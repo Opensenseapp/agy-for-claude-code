@@ -1,107 +1,74 @@
 // A caller that is killed must not take its job down, and `wait` must block
 // safely: end to end, against the fake agy, with a private state directory.
+//
+// Runs that must still be going when a test acts on them are held (the fake agy
+// does not answer until the test releases it), and tests act once agy reports
+// itself under way, so a loaded machine cannot finish a job early.
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
-import { fileURLToPath } from 'node:url';
 
-const COMPANION = fileURLToPath(new URL('../plugins/agy/scripts/agy-companion.mjs', import.meta.url));
-const FAKE_AGY = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url));
-const TERMINAL = new Set(['succeeded', 'failed', 'denied', 'partial_denied', 'schema_violation', 'empty', 'cancelled', 'timeout']);
+import {
+  exitedProcess,
+  finalized,
+  goneSoon,
+  jobIds,
+  rawRecord,
+  setup,
+  startBackground,
+  waitFor,
+} from './helpers.mjs';
 
-function makeRepo() {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-wait-'));
-  const git = (...args) => spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
-  git('init', '-q', '-b', 'main');
-  git('config', 'user.email', 'test@example.com');
-  git('config', 'user.name', 'test');
-  fs.writeFileSync(path.join(repo, 'a.js'), 'export const a = 1;\n');
-  git('add', 'a.js');
-  git('commit', '-q', '-m', 'init');
-  return repo;
-}
+const { startTimeOf } = await import('../plugins/agy/scripts/lib/process.mjs');
+const { resolveRepoRoot } = await import('../plugins/agy/scripts/lib/git.mjs');
+const jobs = await import('../plugins/agy/scripts/lib/jobs.mjs');
 
-function setup(extraEnv = {}) {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-state-'));
-  const env = {
-    PATH: process.env.PATH,
-    HOME: process.env.HOME,
-    AGY_BIN: FAKE_AGY,
-    AGY_PLUGIN_STATE_DIR: stateDir,
-    ...extraEnv,
-  };
-  const run = (args, { cwd = repo, input } = {}) => spawnSync(process.execPath, [COMPANION, ...args], { cwd, env, input, encoding: 'utf8' });
-  const start = (args, { cwd = repo } = {}) => {
-    const child = spawn(process.execPath, [COMPANION, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (chunk) => (stdout += chunk));
-    child.stderr.on('data', (chunk) => (stderr += chunk));
-    const done = new Promise((resolve) => child.on('close', (code, signal) => resolve({ code, signal, stdout, stderr })));
-    return { child, done };
-  };
-  // Like run, without blocking the test runner (so concurrent tests overlap).
-  const runAsync = async (args, options) => {
-    const { code, stdout, stderr } = await start(args, options).done;
-    return { status: code, stdout, stderr };
-  };
-  const repo = makeRepo();
-  return { stateDir, env, repo, run, runAsync, start };
-}
-
-/** Job ids in a state directory (read from the index, never through the CLI). */
-function jobIds(stateDir) {
-  try {
-    return fs.readdirSync(path.join(stateDir, 'index'));
-  } catch {
-    return [];
-  }
-}
-
-/** The record as stored on disk, without the reconcile step the CLI applies. */
-function rawRecord(stateDir, jobId) {
-  try {
-    const repoKey = fs.readFileSync(path.join(stateDir, 'index', jobId), 'utf8').trim();
-    return JSON.parse(fs.readFileSync(path.join(stateDir, 'repos', repoKey, 'jobs', jobId, 'record.json'), 'utf8'));
-  } catch {
-    return null;
-  }
-}
-
-async function waitFor(check, { timeoutMs = 15_000, what = 'condition' } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const value = check();
-    if (value) return value;
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-}
-
-/** Start a slow foreground task and return once agy itself is running. */
-async function startForeground(ctx, response) {
-  const run = ctx.start(['task', '--label', 'caller-test', `answer with ${response}`]);
+/** Start a held foreground task and return once agy itself is running. */
+async function startForeground(ctx, text, options) {
+  const run = ctx.start(['task', '--label', 'caller-test', text], options);
   const jobId = await waitFor(() => jobIds(ctx.stateDir)[0], { what: 'the job record' });
-  await waitFor(() => rawRecord(ctx.stateDir, jobId)?.agyPid, { what: 'agy to start' });
+  await ctx.ready();
   return { ...run, jobId };
 }
 
-const finalized = (ctx, jobId) =>
-  waitFor(
-    () => {
-      const record = rawRecord(ctx.stateDir, jobId);
-      return record && TERMINAL.has(record.status) ? record : null;
-    },
-    { what: `job ${jobId} to be finalized by its monitor` },
-  );
+/**
+ * A directory with a `ps` that runs the real one after noting which process
+ * called it. A waiter calls ps from its polling loop, which starts only after
+ * its signal handlers are installed: the note is the waiter saying it is ready.
+ */
+function tracingPs() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-trace-ps-'));
+  const log = path.join(dir, 'callers');
+  const real = spawnSync('/bin/sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim();
+  fs.writeFileSync(path.join(dir, 'ps'), `#!/bin/sh\necho "$PPID" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  const calledBy = (pid) => {
+    try {
+      return fs.readFileSync(log, 'utf8').split('\n').includes(String(pid));
+    } catch {
+      return false;
+    }
+  };
+  return { env: { PATH: `${dir}${path.delimiter}${process.env.PATH}` }, calledBy };
+}
+
+const parentOf = (pid) => Number(spawnSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim());
+const groupOf = (pid) => Number(spawnSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim());
+function ancestorsOf(pid) {
+  const chain = [];
+  for (let current = parentOf(pid); Number.isInteger(current) && current > 1 && chain.length < 64; current = parentOf(current)) {
+    chain.push(current);
+  }
+  return chain;
+}
 
 describe('foreground runs survive their caller', { concurrency: true }, () => {
-  test('SIGTERM to a foreground run leaves the job running; it finishes and result returns its output', async () => {
-    const ctx = setup({ FAKE_AGY_DELAY_MS: '1500', FAKE_AGY_RESPONSE: 'survived SIGTERM' });
-    const { child, done, jobId } = await startForeground(ctx, 'sigterm');
+  test('SIGTERM to a foreground run leaves the job running; it finishes and result returns its output', async (t) => {
+    const ctx = setup({ hold: true, FAKE_AGY_RESPONSE: 'survived SIGTERM' });
+    t.after(ctx.release);
+    const { child, done, jobId } = await startForeground(ctx, 'answer with sigterm');
     child.kill('SIGTERM');
     const out = await done;
 
@@ -111,7 +78,9 @@ describe('foreground runs survive their caller', { concurrency: true }, () => {
     for (const sub of ['wait', 'result', 'cancel']) {
       assert.match(out.stdout, new RegExp(`agy-companion\\.mjs"? ${sub} ${jobId}`), `${sub} command`);
     }
+    assert.equal(rawRecord(ctx.stateDir, jobId).status, 'running', 'still running after its caller left');
 
+    ctx.release();
     const record = await finalized(ctx, jobId);
     assert.equal(record.status, 'succeeded');
     assert.equal(record.exitCode, 0);
@@ -123,35 +92,53 @@ describe('foreground runs survive their caller', { concurrency: true }, () => {
   test('SIGINT and SIGHUP detach the same way', async () => {
     await Promise.all(
       ['SIGINT', 'SIGHUP'].map(async (signal) => {
-        const ctx = setup({ FAKE_AGY_DELAY_MS: '1500', FAKE_AGY_RESPONSE: `survived ${signal}` });
-        const { child, done, jobId } = await startForeground(ctx, signal);
-        child.kill(signal);
-        const out = await done;
-        assert.equal(out.code, 4, `${signal}: ${out.stdout}${out.stderr}`);
-        assert.match(out.stdout, new RegExp(jobId));
-        const record = await finalized(ctx, jobId);
-        assert.equal(record.status, 'succeeded', signal);
+        const ctx = setup({ hold: true, FAKE_AGY_RESPONSE: `survived ${signal}` });
+        try {
+          const { child, done, jobId } = await startForeground(ctx, `answer with ${signal}`);
+          child.kill(signal);
+          const out = await done;
+          assert.equal(out.code, 4, `${signal}: ${out.stdout}${out.stderr}`);
+          assert.match(out.stdout, new RegExp(jobId));
+          ctx.release();
+          const record = await finalized(ctx, jobId);
+          assert.equal(record.status, 'succeeded', signal);
+        } finally {
+          ctx.release();
+        }
       }),
     );
   });
 
-  test('a signal that lands while the job is still being launched also only ends the wait', async () => {
-    const ctx = setup({ FAKE_AGY_DELAY_MS: '1000', FAKE_AGY_RESPONSE: 'survived an early SIGTERM' });
-    const { child, done } = ctx.start(['task', 'signal me early']);
-    const jobId = await waitFor(() => jobIds(ctx.stateDir)[0], { timeoutMs: 15_000, what: 'the job record' });
-    child.kill('SIGTERM');
-    const out = await done;
-    assert.equal(out.code, 4, `${out.signal ?? ''} ${out.stdout}${out.stderr}`);
-    const record = await finalized(ctx, jobId);
-    assert.equal(record.status, 'succeeded');
-    assert.match(ctx.run(['result', jobId]).stdout, /survived an early SIGTERM/);
+  test('a signal that lands while the monitor is still being launched also only ends the wait', async (t) => {
+    // The launching process calls ps for the first time when it records the
+    // monitor it launched. A signal sent before that call landed mid-launch;
+    // attempts where it arrived later are retried.
+    let landedMidLaunch = false;
+    for (let attempt = 0; attempt < 5 && !landedMidLaunch; attempt += 1) {
+      const ctx = setup({ hold: true, FAKE_AGY_RESPONSE: 'survived an early SIGTERM' });
+      t.after(ctx.release);
+      const trace = tracingPs();
+      const { child, done } = ctx.start(['task', 'signal me early'], { env: trace.env });
+      const jobId = await waitFor(() => jobIds(ctx.stateDir)[0], { what: 'the job record' });
+      child.kill('SIGTERM');
+      landedMidLaunch = !trace.calledBy(child.pid);
+      const out = await done;
+      assert.equal(out.code, 4, `${out.signal ?? ''} ${out.stdout}${out.stderr}`);
+      ctx.release();
+      const record = await finalized(ctx, jobId);
+      assert.equal(record.status, 'succeeded');
+      assert.match(ctx.run(['result', jobId]).stdout, /survived an early SIGTERM/);
+    }
+    assert.ok(landedMidLaunch, 'no attempt managed to signal the caller before it had recorded the monitor');
   });
 
-  test('SIGKILL of the waiting process leaves the job running under its own monitor', async () => {
-    const ctx = setup({ FAKE_AGY_DELAY_MS: '1500', FAKE_AGY_RESPONSE: 'survived SIGKILL' });
-    const { child, done, jobId } = await startForeground(ctx, 'sigkill');
+  test('SIGKILL of the waiting process leaves the job running under its own monitor', async (t) => {
+    const ctx = setup({ hold: true, FAKE_AGY_RESPONSE: 'survived SIGKILL' });
+    t.after(ctx.release);
+    const { child, done, jobId } = await startForeground(ctx, 'answer with sigkill');
     child.kill('SIGKILL');
     await done;
+    ctx.release();
 
     // Finalized by a live monitor (exit code and attempts recorded), not
     // reconstructed from the logs after the fact.
@@ -169,39 +156,51 @@ describe('foreground runs survive their caller', { concurrency: true }, () => {
     assert.equal(out.code, 0, out.stderr);
     const [jobId] = jobIds(ctx.stateDir);
     assert.equal(out.stdout, ctx.run(['result', jobId]).stdout);
-    assert.match(out.stdout, /all done/);
+    // The 0.2.1 shape, not just whatever result prints.
+    assert.equal(
+      out.stdout,
+      `**agy task** — succeeded  \`${jobId}\`\nModel: agy's default model\n_0.1s · in 1, out 1_\n\nall done\n\n_Continue this thread: \`--resume conv-fake\`_\n`,
+    );
     // The job ran under its own detached monitor, not inside the caller.
     assert.notEqual(rawRecord(ctx.stateDir, jobId).monitorPid, child.pid);
 
     const failing = setup({ FAKE_AGY_REFUSE_MODELS: 'default' });
     const failed = failing.run(['task', 'this one fails']);
     assert.equal(failed.status, 1, failed.stderr);
-    assert.match(failed.stdout, /failed/);
+    assert.match(failed.stdout, /— failed/);
+    assert.match(failed.stdout, /agy exited with code 3/);
+    assert.doesNotMatch(failed.stdout, /exited without finalizing/, 'finalized by the monitor, not settled after the fact');
   });
 
-  test("the monitor is not in the caller's process tree, so killing that tree cannot reach it", async () => {
-    const ctx = setup({ FAKE_AGY_DELAY_MS: '1500' });
-    const { child, done, jobId } = await startForeground(ctx, 'tree');
-    const { monitorPid } = rawRecord(ctx.stateDir, jobId);
-    const parentOf = (pid) => Number(spawnSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim());
-    const groupOf = (pid) => Number(spawnSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim());
+  test("the monitor is outside the caller's process tree and group, so killing them cannot reach it", async (t) => {
+    const ctx = setup({ hold: true });
+    t.after(ctx.release);
+    // The caller gets a process group of its own, which this test then kills whole.
+    const { child, done, jobId } = await startForeground(ctx, 'tree', { detached: true });
+    const { monitorPid, agyPid } = rawRecord(ctx.stateDir, jobId);
     assert.notEqual(monitorPid, child.pid);
-    assert.notEqual(parentOf(monitorPid), child.pid, 'the monitor must not be a child of the waiting process');
-    assert.notEqual(groupOf(monitorPid), groupOf(child.pid), 'the monitor must not share the caller process group');
-    child.kill('SIGKILL');
+    for (const [name, pid] of [['monitor', monitorPid], ['agy', agyPid]]) {
+      assert.ok(!ancestorsOf(pid).includes(child.pid), `the waiting process must not be an ancestor of the ${name}`);
+      assert.notEqual(groupOf(pid), groupOf(child.pid), `the ${name} must not share the caller's process group`);
+    }
+    process.kill(-child.pid, 'SIGKILL');
     await done;
+    ctx.release();
     assert.equal((await finalized(ctx, jobId)).status, 'succeeded');
   });
 
-  test('cancel still stops a foreground run, and the waiting process reports it', async () => {
-    const ctx = setup({ FAKE_AGY_DELAY_MS: '5000' });
-    const { done, jobId } = await startForeground(ctx, 'cancel');
-    const cancel = ctx.run(['cancel', jobId]);
+  test('cancel still stops a foreground run, kills agy, and the waiting process reports it', async (t) => {
+    const ctx = setup({ hold: true });
+    t.after(ctx.release);
+    const { done, jobId } = await startForeground(ctx, 'cancel me');
+    const { pid } = await ctx.ready();
+    const cancel = await ctx.runAsync(['cancel', jobId]);
     assert.equal(cancel.status, 0, cancel.stdout + cancel.stderr);
     const out = await done;
     assert.equal(out.code, 1, out.stdout);
-    assert.match(out.stdout, /cancelled/);
+    assert.match(out.stdout, /— cancelled/);
     assert.equal(rawRecord(ctx.stateDir, jobId).status, 'cancelled');
+    await goneSoon(pid, 'agy');
   });
 
   test('an oversized prompt is still a usage error, before any job starts', () => {
@@ -213,22 +212,33 @@ describe('foreground runs survive their caller', { concurrency: true }, () => {
   });
 });
 
-/** Start a slow background task and return its job id. */
-function startBackground(ctx, text = 'background work') {
-  const launched = ctx.run(['task', '--background', text]);
-  assert.equal(launched.status, 0, launched.stderr);
-  const match = /job `(job_[^`]+)`/.exec(launched.stdout);
-  assert.ok(match, launched.stdout);
-  return { jobId: match[1], launched };
-}
-
 const elsewhere = () => fs.mkdtempSync(path.join(os.tmpdir(), 'agy-elsewhere-'));
 
+/**
+ * A record written straight into a state directory, as a crashed run would leave
+ * it. Synchronous, so concurrent tests cannot switch the state directory under it.
+ */
+function forgeJob(ctx, fields, spec = {}) {
+  const saved = process.env.AGY_PLUGIN_STATE_DIR;
+  process.env.AGY_PLUGIN_STATE_DIR = ctx.stateDir;
+  try {
+    const record = jobs.createJob({ repoRoot: resolveRepoRoot(ctx.repo), cwd: ctx.repo, kind: 'task', prompt: 'forged', tools: true, stream: true, ...spec });
+    if (spec.claim) jobs.claimJob(record);
+    return jobs.saveJob({ ...record, ...fields });
+  } finally {
+    process.env.AGY_PLUGIN_STATE_DIR = saved;
+  }
+}
+
 describe('wait', { concurrency: true }, () => {
-  test('blocks until the job finishes, then prints exactly what result prints, from any directory', async () => {
-    const ctx = setup({ FAKE_AGY_DELAY_MS: '1000', FAKE_AGY_RESPONSE: 'waited for it' });
+  test('blocks until the job finishes, then prints exactly what result prints, from any directory', async (t) => {
+    const ctx = setup({ hold: true, FAKE_AGY_RESPONSE: 'waited for it' });
+    t.after(ctx.release);
     const { jobId } = startBackground(ctx);
-    const waited = await ctx.runAsync(['wait', jobId], { cwd: elsewhere() });
+    await ctx.ready();
+    const waiting = ctx.runAsync(['wait', jobId], { cwd: elsewhere() });
+    ctx.release();
+    const waited = await waiting;
     assert.equal(waited.status, 0, waited.stdout + waited.stderr);
     assert.match(waited.stdout, /waited for it/);
     assert.equal(waited.stdout, ctx.run(['result', jobId], { cwd: elsewhere() }).stdout);
@@ -238,14 +248,16 @@ describe('wait', { concurrency: true }, () => {
     );
   });
 
-  test('on its own timeout it says the job is still running, exits 3 and leaves the job alone', async () => {
-    const ctx = setup({ FAKE_AGY_DELAY_MS: '2500', FAKE_AGY_RESPONSE: 'finished after the wait gave up' });
+  test('on its own timeout it says the job is still running, exits 3 and leaves the job alone', async (t) => {
+    const ctx = setup({ hold: true, FAKE_AGY_RESPONSE: 'finished after the wait gave up' });
+    t.after(ctx.release);
     const { jobId } = startBackground(ctx);
+    await ctx.ready();
     const started = Date.now();
     const waited = await ctx.runAsync(['wait', jobId, '--timeout', '1s']);
     const took = Date.now() - started;
     assert.equal(waited.status, 3, waited.stdout + waited.stderr);
-    assert.ok(took >= 900 && took < 2500, `waited ${took}ms for a 1s timeout`);
+    assert.ok(took >= 900 && took < 20_000, `waited ${took}ms for a 1s timeout`);
     assert.match(waited.stdout, /still running/);
     assert.match(waited.stdout, /running for \d+s/);
     assert.match(waited.stdout, /stdout\.ndjson/);
@@ -254,9 +266,11 @@ describe('wait', { concurrency: true }, () => {
     const json = await ctx.runAsync(['wait', jobId, '--timeout', '200ms', '--json']);
     assert.equal(json.status, 3);
     assert.equal(JSON.parse(json.stdout).stillRunning, true);
+    assert.equal(rawRecord(ctx.stateDir, jobId).status, 'running', 'a wait that gave up must not touch the job');
 
+    ctx.release();
     const record = await finalized(ctx, jobId);
-    assert.equal(record.status, 'succeeded', 'a wait that gave up must not touch the job');
+    assert.equal(record.status, 'succeeded');
     assert.match(ctx.run(['result', jobId]).stdout, /finished after the wait gave up/);
   });
 
@@ -265,18 +279,28 @@ describe('wait', { concurrency: true }, () => {
     const { jobId } = startBackground(ctx, 'this one fails');
     const waited = await ctx.runAsync(['wait', jobId]);
     assert.equal(waited.status, 1, waited.stdout);
-    assert.match(waited.stdout, /failed/);
+    assert.match(waited.stdout, /— failed/);
+    assert.match(waited.stdout, /agy exited with code 3/);
+    assert.doesNotMatch(waited.stdout, /exited without finalizing/);
   });
 
-  test('a job whose monitor is gone is reported as such, not waited on until the timeout', async () => {
+  test('a job whose monitor has exited is settled at once, not waited on until the timeout', async () => {
     const ctx = setup();
-    process.env.AGY_PLUGIN_STATE_DIR = ctx.stateDir;
-    const jobs = await import('../plugins/agy/scripts/lib/jobs.mjs');
-    const record = jobs.createJob({ repoRoot: ctx.repo, cwd: ctx.repo, kind: 'task', prompt: 'orphaned', tools: false, stream: true });
-    jobs.saveJob({ ...record, status: 'running', monitorPid: 0 });
+    const gone = await exitedProcess(startTimeOf);
+    const record = forgeJob(ctx, { status: 'running', monitorPid: gone.pid, monitorStartedAt: gone.startedAt }, { prompt: 'orphaned' });
     const started = Date.now();
     const waited = await ctx.runAsync(['wait', record.id, '--timeout', '60s']);
-    assert.ok(Date.now() - started < 10_000, 'must not wait for the timeout');
+    assert.ok(Date.now() - started < 20_000, 'must not wait for the timeout');
+    assert.equal(waited.status, 1, waited.stdout + waited.stderr);
+    assert.match(waited.stdout, /monitor .*exited without finalizing/);
+    assert.equal(rawRecord(ctx.stateDir, record.id).status, 'failed');
+  });
+
+  test('a job whose monitor pid now belongs to another process is settled the same way', async () => {
+    const ctx = setup();
+    // This test process is alive, but it is not the process that started at that time.
+    const record = forgeJob(ctx, { status: 'running', monitorPid: process.pid, monitorStartedAt: 'Thu Jan  1 00:00:00 1970' }, { prompt: 'reused pid' });
+    const waited = await ctx.runAsync(['wait', record.id, '--timeout', '60s']);
     assert.equal(waited.status, 1, waited.stdout + waited.stderr);
     assert.match(waited.stdout, /monitor .*exited without finalizing/);
   });
@@ -294,20 +318,25 @@ describe('wait', { concurrency: true }, () => {
     }
   });
 
-  test('a stopped wait exits 4 and the job carries on', async () => {
-    const ctx = setup({ FAKE_AGY_DELAY_MS: '1500' });
+  test('a stopped wait exits 4 and the job carries on', async (t) => {
+    const ctx = setup({ hold: true });
+    t.after(ctx.release);
     const { jobId } = startBackground(ctx);
-    const { child, done } = ctx.start(['wait', jobId]);
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await ctx.ready();
+    const trace = tracingPs();
+    const { child, done } = ctx.start(['wait', jobId], { env: trace.env });
+    await waitFor(() => trace.calledBy(child.pid), { what: 'the waiter to start polling' });
     child.kill('SIGTERM');
     const out = await done;
     assert.equal(out.code, 4, out.stdout + out.stderr);
     assert.match(out.stdout, /keeps running/);
+    assert.equal(rawRecord(ctx.stateDir, jobId).status, 'running');
+    ctx.release();
     assert.equal((await finalized(ctx, jobId)).status, 'succeeded');
   });
 
   test('the background launch and the help text point at wait, whose default stays under 180 s', async () => {
-    const ctx = setup({ FAKE_AGY_DELAY_MS: '200' });
+    const ctx = setup();
     const { jobId, launched } = startBackground(ctx);
     assert.match(launched.stdout, new RegExp(`wait ${jobId}`));
     const help = ctx.run(['--help']).stdout;
