@@ -309,6 +309,21 @@ describe('wait', { concurrency: true }, () => {
     assert.match(waited.stdout, /monitor .*exited without finalizing/);
   });
 
+  test('a job it settles prints exactly what result prints, however it was settled', async () => {
+    const ctx = setup();
+    const gone = await exitedProcess(startTimeOf);
+    const orphan = forgeJob(ctx, { status: 'running', monitorPid: gone.pid, monitorStartedAt: gone.startedAt }, { prompt: 'settled by wait' });
+    const waited = await ctx.runAsync(['wait', orphan.id, '--timeout', '60s']);
+    assert.equal(waited.status, 1, waited.stdout + waited.stderr);
+    assert.match(waited.stdout, /monitor exited without finalizing/);
+    assert.equal(waited.stdout, ctx.run(['result', orphan.id]).stdout);
+
+    const abandoned = forgeJob(ctx, { createdAt: new Date(Date.now() - 120_000).toISOString() }, { prompt: 'never launched' });
+    const waitedAbandoned = await ctx.runAsync(['wait', abandoned.id]);
+    assert.match(waitedAbandoned.stdout, /never started/);
+    assert.equal(waitedAbandoned.stdout, ctx.run(['result', abandoned.id]).stdout);
+  });
+
   test('a malformed or unknown job id is a usage error', () => {
     const ctx = setup();
     for (const [args, message] of [

@@ -547,24 +547,13 @@ async function waitAndReport(jobId, { timeoutMs, json, guard = detachGuard() }) 
   }
 
   switch (outcome.state) {
+    // A job nobody was running any more is settled the way `status` and
+    // `result` would settle it, and its outcome says so (its reason, and
+    // "settledBy" in JSON): either way this prints exactly what `result` prints.
     case 'terminal':
+    case 'settled':
       printFinished(outcome.record, { json });
       return exitCodeFor(outcome.record);
-
-    case 'settled': {
-      // Nobody was running it any more, so it was settled the way `status` and
-      // `result` would settle it. The JSON form is exactly what `result --json` prints.
-      const { record } = outcome;
-      if (!json) {
-        process.stdout.write(
-          record.settledBy === 'abandoned'
-            ? `Job \`${record.id}\` never started: its launch was interrupted before a monitor took it over. Run the request again.\n\n`
-            : `The monitor for job \`${record.id}\` exited without finalizing it; settled from its logs.\n\n`,
-        );
-      }
-      printFinished(record, { json });
-      return exitCodeFor(record);
-    }
 
     case 'timeout':
       process.stdout.write(
