@@ -39,9 +39,21 @@ function gitOk(args, cwd) {
   }
 }
 
+/**
+ * The repository root, or null outside a repository. Every command probes this,
+ * so git's stderr is captured rather than inherited: outside a repository git
+ * prints "fatal: not a git repository", which is an answer here, not an error.
+ */
 export function resolveRepoRoot(cwd = process.cwd()) {
   try {
-    return git(['rev-parse', '--show-toplevel'], cwd).trim() || null;
+    return (
+      execFileSync('git', ['rev-parse', '--show-toplevel'], {
+        cwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 30_000,
+      }).trim() || null
+    );
   } catch {
     return null;
   }

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fix: no git noise outside a repository.** `status`, `cancel`, `prune`, `/agy:setup` and the other commands no longer print git's `fatal: not a git repository` when run from a folder that isn't in one. `/agy:review` and `/agy:adversarial-review` there now say they need a git repository, instead of printing git's usage text and reporting "no changes found".
+
 ## 0.2.1 (2026-11-15)
 
 - **Fix: dead jobs no longer read "running" forever.** A job whose monitor died without finalizing (reboot, SIGKILL) was kept as `running` whenever its pid had been reused by another process. `status` showed one such job as `running (quiet 603h)`. Records now carry the monitor's start time, and `status`, `result` and duplicate detection check it. Older records fall back to matching the companion script in the process's command line.

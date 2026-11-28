@@ -176,9 +176,17 @@ async function optionalText(flags, positionals) {
 
 /** The diff packet shared by review and adversarial-review. */
 function reviewPacket(flags, ctx) {
+  // Outside a repository every git call below would fail and print its own
+  // usage text; say what is wrong instead.
+  if (!ctx.repoRoot) {
+    throw new UsageError(
+      'review needs a git repository',
+      `${ctx.cwd} is not inside one; run it from the repository whose change you want reviewed`,
+    );
+  }
   const paths = flags.paths ? flags.paths.split(',').map((p) => p.trim()).filter(Boolean) : [];
   const packetInfo = buildDiffPacket({
-    cwd: ctx.repoRoot ?? ctx.cwd,
+    cwd: ctx.repoRoot,
     base: flags.base,
     paths,
     includeUntracked: Boolean(flags['include-untracked']),

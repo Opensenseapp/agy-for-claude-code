@@ -101,4 +101,21 @@ describe('output hygiene', () => {
     const doctor = companion(['doctor']);
     assert.doesNotMatch(`${doctor.stdout}${doctor.stderr}`, /Fetching available models/);
   });
+
+  test("outside a git repository, git's own errors do not reach the user", () => {
+    for (const args of [['status'], ['status', '--all'], ['doctor'], ['cancel', '--all'], ['prune'], ['task', '--dry-run', 'x']]) {
+      const result = companion(args, { cwd: fs.mkdtempSync(path.join(os.tmpdir(), 'agy-norepo-')) });
+      assert.equal(result.status, 0, `${args.join(' ')}: ${result.stderr}`);
+      assert.doesNotMatch(`${result.stdout}${result.stderr}`, /fatal:|not a git repository \(/, args.join(' '));
+    }
+  });
+
+  test('review outside a git repository says it needs one, without git noise', () => {
+    for (const kind of ['review', 'adversarial-review']) {
+      const result = companion([kind], { cwd: fs.mkdtempSync(path.join(os.tmpdir(), 'agy-norepo-')) });
+      assert.equal(result.status, 2, result.stdout);
+      assert.match(result.stderr, /needs a git repository/);
+      assert.doesNotMatch(result.stderr, /fatal:/);
+    }
+  });
 });
