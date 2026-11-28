@@ -12,7 +12,8 @@
  *
  * Points: `before-write` (a job state write, after the read it is based on),
  * `claim-release` (about to remove a dedup claim's owner), `launch` (the job is
- * created and claimed, its monitor not yet started).
+ * created and claimed, its monitor not yet started), `survivor-poll` (cancel,
+ * waiting for agy's supervisor to report back, during one round of polling).
  */
 
 import fs from 'node:fs';

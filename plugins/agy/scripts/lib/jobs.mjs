@@ -68,6 +68,7 @@ import {
 import {
   KILL_WAIT_MS,
   PROCESS,
+  groupExists,
   ownStartTime,
   pidExists,
   processState,
@@ -899,14 +900,24 @@ async function stopSurvivor(record, survivor, { graceMs }) {
   }
   const waitMs = graceMs + KILL_WAIT_MS + SUPERVISOR_SLACK_MS;
   const giveUpAt = Date.now() + waitMs;
+  const alive = () => liveness(processState(survivor.pid, survivor.startedAt ?? null, { marker: survivor.startedAt ? null : SUPERVISOR_MARKER })) !== null;
   for (;;) {
+    // One reading per round, taken after the liveness check: a supervisor that
+    // has exited wrote its last status before it did, so the two agree.
+    const gone = !alive();
+    checkpoint('survivor-poll');
     const status = supervisorStatusOf(record, survivor.statusFile);
     const sent = status?.teardown?.sent ?? [];
-    if (supervisorFinished(status) || !survivorOf(record)) {
-      if (status?.teardown?.result === 'killed' && !(await waitGroupGone(survivor.pgid, KILL_WAIT_MS))) {
+    if (supervisorFinished(status)) {
+      if (status.teardown?.result === 'killed' && !(await waitGroupGone(survivor.pgid, KILL_WAIT_MS))) {
         return { sent, complete: false, warning: `process group ${survivor.pgid} was still there ${Math.round(KILL_WAIT_MS / 1000)}s after SIGKILL` };
       }
       return { sent, complete: true, warning: null };
+    }
+    if (gone) {
+      // It exited without finishing (killed from outside): what is left of its group can no longer be identified.
+      if (!groupExists(survivor.pgid)) return { sent, complete: true, warning: null };
+      return { sent, complete: false, warning: `agy's supervisor (pid ${survivor.pid}) exited before it had stopped agy; process group ${survivor.pgid} may still have processes in it` };
     }
     if (Date.now() >= giveUpAt) {
       return { sent, complete: false, warning: `agy's supervisor (pid ${survivor.pid}) had not reported stopping it after ${Math.round(waitMs / 1000)}s` };

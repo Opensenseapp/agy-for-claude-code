@@ -170,3 +170,56 @@ describe('a job settled while agy is still running', { concurrency: true }, () =
     assert.equal(isRunning(pid) || isRunning(childPid), false, 'agy and its child are gone');
   });
 });
+
+describe('cancel waits for the supervisor it hands a settled job to', () => {
+  test('a supervisor that finishes in the middle of a polling round is reported as it finished, with SIGKILL', async (t) => {
+    // Cancel read the supervisor's status, then looked again to see whether it
+    // was still there. When the supervisor sent SIGKILL and exited between the
+    // two, cancel reported the first reading (SIGTERM only, still stopping) as
+    // complete, without waiting for the group to go.
+    const { spawn } = await import('node:child_process');
+    const { once } = await import('node:events');
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    process.env.AGY_PLUGIN_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-survivor-'));
+    const jobs = await import('../plugins/agy/scripts/lib/jobs.mjs');
+    const paths = await import('../plugins/agy/scripts/lib/paths.mjs');
+    const { startTimeOf } = await import('../plugins/agy/scripts/lib/process.mjs');
+
+    // Stands in for a supervisor in the middle of stopping its group.
+    const supervisor = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { detached: true, stdio: 'ignore' });
+    await once(supervisor, 'spawn');
+    supervisor.unref();
+    t.after(() => killQuietly(supervisor.pid));
+    const job = jobs.createJob({ repoRoot: '/fake/survivor-poll', cwd: '/tmp', kind: 'task', prompt: 'p', tools: false, stream: true });
+    const dir = paths.jobPaths(job.repoKey, job.id);
+    paths.writeJsonAtomic(dir.supervisor(1), { pid: supervisor.pid, teardown: { reason: 'cancel', sent: ['SIGTERM'], result: 'stopping' } });
+    jobs.saveJob({
+      ...job,
+      status: 'running',
+      supervisorPid: supervisor.pid,
+      supervisorStartedAt: startTimeOf(supervisor.pid),
+      supervisorStatus: 'supervisor-1.json',
+      agyPgid: supervisor.pid,
+    });
+    jobs.finalizeJob(job.repoKey, job.id, { status: 'failed', reason: 'settled from its log', survivor: { kind: 'supervisor' } });
+
+    let finished = false;
+    jobs.testHooks.at = (point) => {
+      if (point !== 'survivor-poll' || finished) return;
+      finished = true;
+      paths.writeJsonAtomic(dir.supervisor(1), { pid: supervisor.pid, teardown: { reason: 'cancel', sent: ['SIGTERM', 'SIGKILL'], result: 'killed' } });
+      process.kill(-supervisor.pid, 'SIGKILL');
+    };
+    let outcome;
+    try {
+      outcome = await jobs.requestCancel(job.id, { graceMs: 500 });
+    } finally {
+      jobs.testHooks.at = null;
+    }
+    assert.ok(finished, 'the supervisor finished during a polling round');
+    assert.match(outcome.reason, /SIGTERM, then SIGKILL/, outcome.reason);
+    assert.equal(outcome.ok, true);
+    assert.equal(isRunning(supervisor.pid), false);
+  });
+});
