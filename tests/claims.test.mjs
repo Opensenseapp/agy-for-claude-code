@@ -86,6 +86,8 @@ describe('claim takeover from the command line', () => {
     const saved = process.env.AGY_PLUGIN_STATE_DIR;
     process.env.AGY_PLUGIN_STATE_DIR = ctx.stateDir;
     try {
+      // A job releases its claim just after recording its outcome: wait for that.
+      await waitFor(() => !fs.existsSync(path.join(paths.claimsDir(done.repoKey), done.fingerprint)), { what: "the first run's claim to be released" });
       assert.equal(paths.claimFingerprint(done.repoKey, done.fingerprint, { jobId: firstId, createdAt: done.createdAt }).claimed, true);
     } finally {
       process.env.AGY_PLUGIN_STATE_DIR = saved;
