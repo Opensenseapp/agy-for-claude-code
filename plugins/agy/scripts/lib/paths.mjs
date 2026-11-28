@@ -137,6 +137,8 @@ export function jobPaths(repoKey, jobId) {
     monitor: path.join(dir, 'monitor.json'),
     // Published once: the job's final record. Readers prefer it to record.json.
     outcome: path.join(dir, 'outcome.json'),
+    // Written only by attempt n's supervisor.
+    supervisor: (attempt) => path.join(dir, `supervisor-${attempt}.json`),
   };
 }
 

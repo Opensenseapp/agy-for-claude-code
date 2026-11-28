@@ -79,60 +79,88 @@ describe('terminateGroup', () => {
   });
 
   // The decisions below are driven through injected process operations, so the
-  // cases that real processes cannot be made to produce on demand (a pid reused
-  // between SIGTERM and SIGKILL) are tested exactly.
-  function fakeOps({ leader, group }) {
+  // cases that real processes cannot be made to produce on demand (a group id
+  // reused between two polls) are tested exactly. `sleep` advances a fake clock.
+  function fakeOps({ leader, group, sleepMs }) {
     let clock = 0;
     const sent = [];
-    return {
-      sent,
-      ops: {
-        now: () => clock,
-        sleep: async (ms) => {
-          clock += ms;
-        },
-        processState: () => leader(clock),
-        pidExists: () => leader(clock) !== 'gone',
-        groupExists: () => group(clock),
-        signalGroup: (pgid, signal) => {
-          assert.ok(pgid > 1);
-          sent.push(signal);
-          return true;
-        },
+    const ops = {
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += sleepMs ?? ms;
+      },
+      processState: () => leader(clock),
+      groupExists: () => group(clock, sent),
+      signalGroup: (pgid, signal) => {
+        assert.ok(pgid > 1);
+        sent.push(signal);
+        return true;
       },
     };
+    return { sent, ops, at: () => clock };
   }
 
-  test('does not escalate once the leader pid belongs to another process and the group was lost', async () => {
-    // Verified at first; then nobody is seen in the group for longer than the
-    // continuity window, and the leader pid now has another start time.
-    const { ops, sent } = fakeOps({ leader: (now) => (now === 0 ? 'alive' : 'replaced'), group: (now) => now === 0 });
-    const outcome = await processLib.terminateGroup({ pgid: 4242, pid: 4242, startedAt: 'then' }, { graceMs: 5000, pollMs: 100, ops });
-    assert.deepEqual(sent, ['SIGTERM']);
-    assert.equal(outcome.gone, true);
+  test('does not escalate once the leader pid belongs to another process, though a group with that id is seen at every poll', async () => {
+    // The group's processes exit and the id is reused between two polls. A group
+    // id seen again is not the same group: only the identified leader is.
+    const { ops, sent } = fakeOps({ leader: (now) => (now === 0 ? 'alive' : 'replaced'), group: () => true });
+    const outcome = await processLib.terminateGroup({ pgid: 4242, pid: 4242, startedAt: 'then' }, { graceMs: 1000, pollMs: 100, ops });
+    assert.deepEqual(sent, ['SIGTERM'], 'SIGKILL must not go to a group that can no longer be shown to be the job\'s');
+    assert.equal(outcome.complete, false);
+    assert.match(outcome.warning, /could no longer be shown|exited/);
   });
 
-  test('does not escalate when the leader pid was reused while the group is unobserved', async () => {
-    // A slow poll (3 s) breaks continuity; the leader pid now names another process.
+  test('does not escalate when the leader pid was reused while the group went unobserved', async () => {
     const { ops, sent } = fakeOps({ leader: (now) => (now === 0 ? 'alive' : 'replaced'), group: () => true });
     const outcome = await processLib.terminateGroup({ pgid: 4242, pid: 4242, startedAt: 'then' }, { graceMs: 5000, pollMs: 3000, ops });
     assert.deepEqual(sent, ['SIGTERM'], 'a group that cannot be shown to be ours is not killed');
     assert.equal(outcome.verified, false);
+    assert.equal(outcome.complete, false);
   });
 
-  test('kills survivors in the group after the leader has exited', async () => {
-    // The leader dies on SIGTERM; a child in its group stays. The group has been
-    // observed without a gap, so it is still the job's and gets SIGKILL.
-    let killed = false;
-    const { ops, sent } = fakeOps({ leader: (now) => (now === 0 ? 'alive' : 'gone'), group: () => !killed });
-    const signalGroup = ops.signalGroup;
-    ops.signalGroup = (pgid, signal) => {
-      if (signal === 'SIGKILL') killed = true;
-      return signalGroup(pgid, signal);
-    };
-    const outcome = await processLib.terminateGroup({ pgid: 4242, pid: 4242, startedAt: 'then' }, { graceMs: 1000, pollMs: 100, ops });
+  test('when the leader exits on SIGTERM and a stubborn process stays, a descheduled teardown says it is incomplete', async () => {
+    // The leader dies on SIGTERM, a child in its group ignores it, and the
+    // caller is descheduled for 1.2 s at a time. Nothing identifies the group any
+    // more, so it cannot be sent SIGKILL from here, and the result must say so
+    // rather than look finished. (Jobs started now have a supervisor that stays
+    // the group's leader for exactly this reason; see supervisor.test.mjs.)
+    const { ops, sent } = fakeOps({ leader: (now) => (now === 0 ? 'alive' : 'gone'), group: () => true, sleepMs: 1200 });
+    const outcome = await processLib.terminateGroup({ pgid: 4242, pid: 4242, startedAt: 'then' }, { graceMs: 5000, pollMs: 100, ops });
+    assert.deepEqual(sent, ['SIGTERM']);
+    assert.equal(outcome.complete, false, 'an incomplete teardown is reported as incomplete');
+    assert.match(outcome.warning, /still in process group 4242/);
+  });
+
+  test('after SIGKILL it waits for the group in time, not in a fixed number of polls', async () => {
+    // A loaded machine can take a few seconds to tear a large group down.
+    let killedAt = null;
+    const { ops, sent } = fakeOps({
+      leader: () => 'alive',
+      group: (now, signals) => {
+        if (signals.includes('SIGKILL')) killedAt ??= now;
+        return killedAt === null || now - killedAt < 3000;
+      },
+    });
+    const outcome = await processLib.terminateGroup({ pgid: 4242, pid: 4242, startedAt: 'then' }, { graceMs: 500, pollMs: 100, killWaitMs: 10_000, ops });
     assert.deepEqual(sent, ['SIGTERM', 'SIGKILL']);
-    assert.equal(outcome.gone, true);
+    assert.equal(outcome.gone, true, 'the group was gone 3 s after SIGKILL, well inside the wait');
+    assert.equal(outcome.complete, true);
+  });
+
+  test('a group still there when the wait after SIGKILL runs out is reported, with a warning', async () => {
+    const { ops, sent, at } = fakeOps({ leader: () => 'alive', group: () => true });
+    const outcome = await processLib.terminateGroup({ pgid: 4242, pid: 4242, startedAt: 'then' }, { graceMs: 500, pollMs: 100, killWaitMs: 2000, ops });
+    assert.deepEqual(sent, ['SIGTERM', 'SIGKILL']);
+    assert.equal(outcome.complete, false);
+    assert.match(outcome.warning, /still there 2s after SIGKILL/);
+    assert.ok(at() >= 2500, 'it waited the whole bound before giving up');
+  });
+
+  test('a group that empties during the grace period is not sent SIGKILL', async () => {
+    const { ops, sent } = fakeOps({ leader: () => 'alive', group: (now) => now < 300 });
+    const outcome = await processLib.terminateGroup({ pgid: 4242, pid: 4242, startedAt: 'then' }, { graceMs: 5000, pollMs: 100, ops });
+    assert.deepEqual(sent, ['SIGTERM']);
+    assert.equal(outcome.complete, true);
   });
 
   test('never signals process group 0 or 1', async () => {
@@ -144,10 +172,11 @@ describe('terminateGroup', () => {
     assert.deepEqual(sent, []);
   });
 
-  test('does not signal a group it never verified (leader already gone)', async () => {
+  test('does not signal a group it never identified (leader already gone)', async () => {
     const { ops, sent } = fakeOps({ leader: () => 'gone', group: () => true });
     const outcome = await processLib.terminateGroup({ pgid: 4242, pid: 4242, startedAt: 'then' }, { graceMs: 100, ops });
     assert.deepEqual(sent, []);
     assert.equal(outcome.verified, false);
+    assert.equal(outcome.complete, false);
   });
 });

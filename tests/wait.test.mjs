@@ -178,9 +178,11 @@ describe('foreground runs survive their caller', { concurrency: true }, () => {
     t.after(ctx.release);
     // The caller gets a process group of its own, which this test then kills whole.
     const { child, done, jobId } = await startForeground(ctx, 'tree', { detached: true });
-    const { monitorPid, agyPid } = rawRecord(ctx.stateDir, jobId);
+    const { pid: agyPid } = await ctx.ready();
+    const { monitorPid, supervisorPid } = await waitFor(() => rawRecord(ctx.stateDir, jobId)?.supervisorPid && rawRecord(ctx.stateDir, jobId), { what: 'the supervisor' });
     assert.notEqual(monitorPid, child.pid);
-    for (const [name, pid] of [['monitor', monitorPid], ['agy', agyPid]]) {
+    for (const [name, pid] of [['monitor', monitorPid], ['supervisor', supervisorPid], ['agy', agyPid]]) {
+      assert.ok(Number.isInteger(pid) && pid > 1, `the ${name} has a pid`);
       assert.ok(!ancestorsOf(pid).includes(child.pid), `the waiting process must not be an ancestor of the ${name}`);
       assert.notEqual(groupOf(pid), groupOf(child.pid), `the ${name} must not share the caller's process group`);
     }

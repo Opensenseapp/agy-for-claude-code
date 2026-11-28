@@ -30,6 +30,7 @@ import {
   requestCancel,
   runMonitor,
   spawnMonitor,
+  survivorOf,
   waitForJob,
 } from './lib/jobs.mjs';
 import { validateMediaPaths } from './lib/media.mjs';
@@ -68,7 +69,8 @@ Commands:
                              prints. Gives up after --timeout (default 150s, under
                              the ~180 s after which Claude Code backgrounds a Bash
                              call) with exit code 3, leaving the job running
-  cancel <job-id|--all>      Cancel a running job
+  cancel <job-id|--all>      Cancel a running job (or stop agy still running
+                             under a job that was settled after its monitor died)
   prune [--older-than 7d]    Delete finished job records
 
 Common flags:
@@ -678,7 +680,8 @@ async function cancel(flags, positionals) {
   const ctx = context();
 
   if (flags.all) {
-    const running = listJobs({ repoKey: ctx.repoKey }).filter((record) => !isTerminal(record.status));
+    // Running jobs, and finished ones that were settled while agy was still running.
+    const running = listJobs({ repoKey: ctx.repoKey }).filter((record) => !isTerminal(record.status) || (record.survivor && survivorOf(record)));
     if (running.length === 0) {
       process.stdout.write('No running jobs to cancel.\n');
       return 0;

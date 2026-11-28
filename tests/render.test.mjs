@@ -220,3 +220,20 @@ describe('model header', () => {
     assert.match(text, /Carbon 4 is not available on this account/);
   });
 });
+
+describe('what is left of a job', () => {
+  test('a job settled while agy still runs says so in its status and its result', () => {
+    const settled = record({ status: STATUS.FAILED, reason: 'no result payload in agy output (monitor exited without finalizing)', survivor: { kind: 'supervisor' } });
+    assert.equal(render.statusLabel({ ...settled, workload: 'running' }), 'failed (agy still running)');
+    assert.equal(render.statusLabel({ ...settled, workload: 'unknown' }), 'failed (agy may still be running)');
+    assert.equal(render.statusLabel({ ...settled, workload: null }), 'failed');
+    const text = render.renderResult({ record: { ...settled, workload: 'running' }, response: null, structured: null, stderr: '' });
+    assert.match(text, /> agy still running under this job: `cancel job_20260802T165131Z_abcdef123456` stops it\./);
+  });
+
+  test('a teardown that may have left processes says so in the status', () => {
+    const cancelled = record({ status: STATUS.CANCELLED, reason: 'cancelled by request', teardownIncomplete: true, warnings: ['process group 4242 was still there 10s after SIGKILL'] });
+    assert.equal(render.statusLabel(cancelled), 'cancelled (processes may remain)');
+    assert.match(render.renderResult({ record: cancelled, response: null, structured: null, stderr: '' }), /> warning: process group 4242 was still there/);
+  });
+});

@@ -150,70 +150,93 @@ export function delay(ms) {
 }
 
 /** Sleep that keeps the process alive until it is done. */
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** After SIGKILL, how long to wait for a process group to disappear before saying it has not. */
+export const KILL_WAIT_MS = 10_000;
+
+const defaultOps = { now: Date.now, sleep, processState, groupExists, signalGroup };
 
 /**
- * How long a verified group may go unobserved and still count as the same group.
- * A pgid can only be reused after every process in the group has exited, so a
- * group that has been seen without a gap since it was verified is still ours.
+ * Wait until no process is left in a group, for at most `waitMs`.
+ * @returns {Promise<boolean>} whether the group is gone
  */
-const CONTINUITY_MS = 1000;
-
-const defaultOps = { now: Date.now, sleep, processState, pidExists, groupExists, signalGroup };
+export async function waitGroupGone(pgid, waitMs = KILL_WAIT_MS, { pollMs = 100, ops = defaultOps } = {}) {
+  const until = ops.now() + waitMs;
+  for (;;) {
+    if (!ops.groupExists(pgid)) return true;
+    if (ops.now() >= until) return false;
+    await ops.sleep(pollMs);
+  }
+}
 
 /**
- * Stop a job's process group: SIGTERM to the group, then SIGKILL to whatever is
- * still in it after `graceMs`, whether or not the group leader is still alive.
- * Resolves only once the group is gone, was killed, or can no longer be shown to
- * be the job's, so a caller that awaits it cannot exit with the escalation
- * still pending.
+ * Stop a process group that no supervisor holds: SIGTERM, then SIGKILL after
+ * `graceMs` to whatever is left. Jobs started by this version are stopped by
+ * their supervisor instead (see agy-supervisor.mjs); this is for a group whose
+ * supervisor is gone, and for jobs recorded before supervisors existed.
  *
- * The group is re-verified before every signal. It counts as the job's while:
- * - `child` (the leader, spawned by this process) has not been reaped, so its
- *   pid, and the group id it leads, cannot belong to anyone else; or
- * - the group was verified less than CONTINUITY_MS ago and still exists, which
- *   covers survivors that outlive the leader; or
- * - the leader is still the process recorded at `startedAt`.
- * A leader pid that now belongs to another process (REPLACED) is never taken
- * for the job's. Nothing is signalled before a first verification, and process
- * group 0 or 1 never.
+ * Without a live leader there is nothing that keeps a group id from being
+ * reused, so the group counts as the job's only while `pid`, a process of the
+ * group, is still the process recorded at `startedAt`. That is checked again
+ * immediately before each signal; seeing "some group with this id" is never
+ * taken for identity, however recently it was seen. Process group 0 or 1 is
+ * never signalled.
  *
- * @param {{pgid: number, pid?: number, startedAt?: string|null, child?: import('node:child_process').ChildProcess|null}} target
- * @returns {Promise<{sent: string[], verified: boolean, gone: boolean}>}
+ * It resolves once the group is gone, or once nothing more can be done, and
+ * says which: `complete` is true only when the group is known to be gone, and
+ * otherwise `warning` says what may be left.
+ *
+ * @param {{pgid: number, pid?: number, startedAt?: string|null}} target
+ * @returns {Promise<{sent: string[], verified: boolean, gone: boolean, complete: boolean, warning: string|null}>}
  */
-export async function terminateGroup(target, { graceMs = 5000, pollMs = 100, ops = defaultOps } = {}) {
-  const { pgid, pid = pgid, startedAt = null, child = null } = target ?? {};
+export async function terminateGroup(target, { graceMs = 5000, pollMs = 100, killWaitMs = KILL_WAIT_MS, ops = defaultOps } = {}) {
+  const { pgid, pid = pgid, startedAt = null } = target ?? {};
   const sent = [];
-  if (!Number.isInteger(pgid) || pgid <= 1) return { sent, verified: false, gone: false };
-
-  const unreaped = () => Boolean(child) && child.exitCode === null && child.signalCode === null;
-  let verifiedAt = null;
-  const verify = () => {
-    const now = ops.now();
-    let ours = unreaped();
-    if (!ours && verifiedAt !== null && now - verifiedAt <= CONTINUITY_MS && ops.groupExists(pgid)) ours = true;
-    if (!ours && startedAt) ours = ops.processState(pid, startedAt) === PROCESS.ALIVE;
-    if (ours) verifiedAt = now;
-    return ours;
-  };
-  const present = () => unreaped() || ops.groupExists(pgid);
+  const done = (fields) => ({ sent, warning: null, ...fields });
+  if (!Number.isInteger(pgid) || pgid <= 1) {
+    return done({ verified: false, gone: false, complete: false, warning: 'no usable process group was recorded, so nothing was signalled' });
+  }
+  const ours = () => Boolean(startedAt) && ops.processState(pid, startedAt) === PROCESS.ALIVE;
   const send = (signal) => {
     if (ops.signalGroup(pgid, signal)) sent.push(signal);
   };
 
-  if (!verify()) return { sent, verified: false, gone: !present() };
+  if (!ours()) {
+    const gone = !ops.groupExists(pgid);
+    return done({
+      verified: false,
+      gone,
+      complete: gone,
+      warning: gone ? null : `process group ${pgid} could not be shown to still be the job's, so it was not signalled`,
+    });
+  }
   send('SIGTERM');
 
-  const deadline = ops.now() + graceMs;
+  const killAt = ops.now() + graceMs;
   for (;;) {
     await ops.sleep(pollMs);
-    if (!present()) return { sent, verified: true, gone: true };
-    if (!verify()) return { sent, verified: false, gone: false };
-    if (ops.now() >= deadline) break;
+    if (!ops.groupExists(pgid)) return done({ verified: true, gone: true, complete: true });
+    if (ops.now() >= killAt) break;
   }
 
+  if (!ours()) {
+    return done({
+      verified: false,
+      gone: false,
+      complete: false,
+      warning: `processes were still in process group ${pgid} after SIGTERM, but the process that identified it as the job's had exited, so it was not sent SIGKILL`,
+    });
+  }
   send('SIGKILL');
-  // SIGKILL cannot be caught, but the kernel and the reaper still need a moment.
-  for (let tries = 0; tries < 20 && present(); tries += 1) await ops.sleep(pollMs);
-  return { sent, verified: true, gone: !present() };
+  // SIGKILL cannot be caught, but the kernel and the reaper still need a
+  // moment; on a loaded machine that can be a while, so the wait is bounded in
+  // time, not in polls.
+  const gone = await waitGroupGone(pgid, killWaitMs, { pollMs, ops });
+  return done({
+    verified: true,
+    gone,
+    complete: gone,
+    warning: gone ? null : `process group ${pgid} was still there ${Math.round(killWaitMs / 1000)}s after SIGKILL`,
+  });
 }

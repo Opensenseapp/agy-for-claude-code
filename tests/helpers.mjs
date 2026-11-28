@@ -146,14 +146,17 @@ export function startBackground(ctx, text = 'background work', extra = []) {
   return { jobId: match[1], launched };
 }
 
-const pidExists = (pid) => {
+function pidExists(pid) {
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
     return error.code !== 'ESRCH';
   }
-};
+}
+
+/** True once no process has this pid at all: it has exited and been reaped. */
+export const reaped = (pid) => !pidExists(pid);
 
 /** True while `pid` is a live process (a zombie awaiting its reaper counts as gone). */
 export function isRunning(pid) {

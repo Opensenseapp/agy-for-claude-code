@@ -2,9 +2,9 @@
  * Job lifecycle.
  *
  * Every job, foreground or background, gets its own short-lived monitor
- * process. The monitor — not a daemon, not the Claude session — spawns agy,
- * owns the timeout deadline, captures the exit code and terminating signal,
- * classifies the outcome, and records it.
+ * process. The monitor — not a daemon, not the Claude session — runs agy under
+ * a supervisor, owns the timeout deadline, captures the exit code and
+ * terminating signal, classifies the outcome, and records it.
  *
  * A foreground run only waits on the record. It used to be the monitor itself,
  * so a caller with a short command timeout that sent it SIGTERM cancelled the
@@ -30,7 +30,9 @@
  *   readers prefer it to record.json, so nothing written afterwards changes a
  *   finished job. The monitor publishes it; so do the launching process, and
  *   `wait`, `status`, `result` and `cancel`, for a job nobody runs any more.
- * - cancel.request: written by `cancel`, read by the monitor.
+ * - supervisor-<n>.json: what attempt n's supervisor saw: agy's pid, its exit,
+ *   and how its process group was stopped. Written only by that supervisor.
+ * - cancel.request: written by `cancel`, read by the monitor and the supervisor.
  *
  * A job is only settled on proof that nobody runs it: its monitor's pid is gone,
  * or now belongs to another process. When processes cannot be inspected (a
@@ -63,12 +65,26 @@ import {
   writeIndexEntry,
   writeJsonAtomic,
 } from './paths.mjs';
-import { PROCESS, ownStartTime, pidExists, processState, signalPid, startTimeOf, terminateGroup } from './process.mjs';
+import {
+  KILL_WAIT_MS,
+  PROCESS,
+  ownStartTime,
+  pidExists,
+  processState,
+  signalGroup,
+  signalPid,
+  sleep,
+  startTimeOf,
+  terminateGroup,
+  waitGroupGone,
+} from './process.mjs';
 
 export { testHooks };
 
 const COMPANION = path.resolve(fileURLToPath(new URL('../agy-companion.mjs', import.meta.url)));
+const SUPERVISOR = path.resolve(fileURLToPath(new URL('../agy-supervisor.mjs', import.meta.url)));
 const MONITOR_MARKER = 'agy-companion.mjs';
+const SUPERVISOR_MARKER = 'agy-supervisor.mjs';
 
 export const DEFAULT_TIMEOUT_MS = 30 * 60_000;
 /**
@@ -88,8 +104,10 @@ export const KILL_GRACE_MS = positive(process.env.AGY_KILL_GRACE_MS, 5000);
 export const STARTING_GRACE_MS = 30_000;
 /** How long the launching process waits for its monitor to take the job over. */
 const TAKEOVER_WAIT_MS = 10_000;
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Allowance, beyond the grace period and the SIGKILL wait, for a supervisor to report back. */
+const SUPERVISOR_SLACK_MS = 10_000;
+/** setTimeout fires at once for anything longer. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 function positive(value, fallback) {
   const number = Number(value);
@@ -147,7 +165,7 @@ export function createJob(spec) {
     startedAt: null,
     finishedAt: null,
     monitorPid: null,
-    agyPid: null,
+    supervisorPid: null,
     agyPgid: null,
     model,
     modelSource,
@@ -291,15 +309,11 @@ function abandonJob(record, fields) {
 
 /**
  * Part of finalization rather than a later polling pass, so an abandoned claim
- * cannot block future jobs indefinitely.
+ * cannot block future jobs indefinitely. The cancel request stays: a supervisor
+ * that outlived its monitor may still be watching for it.
  */
 function cleanUp(record) {
   releaseFingerprint(record.repoKey, record.fingerprint, record.id);
-  try {
-    fs.rmSync(jobPaths(record.repoKey, record.id).cancel, { force: true });
-  } catch {
-    /* best effort */
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -527,7 +541,11 @@ export async function runMonitor(repoKey, jobId) {
     if (!record || isTerminal(record.status)) return record;
     return await executeJob(repoKey, jobId);
   } catch (error) {
-    await stopAfterError(repoKey, jobId);
+    try {
+      await activeAttempt?.stop('cancel');
+    } catch {
+      /* recording the outcome matters more */
+    }
     try {
       return finalizeJob(repoKey, jobId, {
         status: STATUS.FAILED,
@@ -541,22 +559,6 @@ export async function runMonitor(repoKey, jobId) {
     for (const name of signals) process.off(name, onSignal);
     monitorCancel = false;
     activeAttempt = null;
-  }
-}
-
-/** After an error in the monitor: stop agy the same way a cancel would, if it is running. */
-async function stopAfterError(repoKey, jobId) {
-  try {
-    if (activeAttempt) {
-      await activeAttempt.stop('cancel');
-      return;
-    }
-    const record = readJob(repoKey, jobId);
-    if (record?.agyPgid) {
-      await terminateGroup({ pgid: record.agyPgid, pid: record.agyPid, startedAt: record.agyStartedAt ?? null }, { graceMs: KILL_GRACE_MS });
-    }
-  } catch {
-    /* finalizing the record matters more */
   }
 }
 
@@ -580,6 +582,8 @@ export async function executeJob(repoKey, jobId) {
   // One deadline for the whole job, shared by a fallback attempt.
   const deadlineAt = Date.now() + record.timeoutMs;
   const attempts = [];
+  const teardownWarnings = [];
+  let teardownIncomplete = false;
   let fallbackNote = null;
   let model = record.model;
   let attempt;
@@ -588,9 +592,11 @@ export async function executeJob(repoKey, jobId) {
   for (let index = 0; index < 2; index += 1) {
     attempt = cancelRequested(paths)
       ? // Told to stop before this attempt started: there is nothing to tear down.
-        { record, code: null, signal: null, timedOut: false, cancelled: true, stdout: '', stderr: '' }
-      : await runAttempt(record, paths, binary, prompt, model, deadlineAt);
+        { record, code: null, signal: null, timedOut: false, cancelled: true, stdout: '', stderr: '', warnings: [], incomplete: false }
+      : await runAttempt(record, paths, binary, prompt, model, deadlineAt, index + 1);
     record = attempt.record;
+    teardownWarnings.push(...attempt.warnings);
+    teardownIncomplete ||= attempt.incomplete;
     outcome = classifyOutcome({
       cancelled: attempt.cancelled,
       timedOut: attempt.timedOut,
@@ -624,7 +630,9 @@ export async function executeJob(repoKey, jobId) {
     status: outcome.status,
     reason: outcome.reason,
     hint: outcome.hint,
-    warnings: outcome.warnings,
+    warnings: [...outcome.warnings, ...teardownWarnings],
+    // Stopping agy may have left processes behind; the warnings say what.
+    teardownIncomplete,
     exitCode: attempt.code,
     signal: attempt.signal ?? null,
     conversationId: outcome.result?.conversation_id ?? null,
@@ -637,11 +645,17 @@ export async function executeJob(repoKey, jobId) {
 }
 
 /**
- * Run agy once with the given model. Output is appended to the job's logs; the
+ * Run agy once with the given model, under a supervisor (agy-supervisor.mjs)
+ * that leads agy's process group. Output is appended to the job's logs; the
  * returned stdout/stderr hold only this attempt's part, so a fallback attempt is
  * classified on its own output.
+ *
+ * Stopping agy (deadline, cancel request, a signal to the monitor, an error in
+ * it) is a SIGTERM to the supervisor, which stops its own group. This process
+ * is the supervisor's parent, so until it has reaped the supervisor that pid
+ * cannot be anybody else's: the one signal sent from here needs no inspection.
  */
-async function runAttempt(record, paths, binary, prompt, model, deadlineAt) {
+async function runAttempt(record, paths, binary, prompt, model, deadlineAt, number) {
   const args = buildAgyArgs({
     prompt,
     tools: record.tools,
@@ -656,86 +670,157 @@ async function runAttempt(record, paths, binary, prompt, model, deadlineAt) {
 
   const stdoutStart = sizeOf(paths.stdout);
   const stderrStart = sizeOf(paths.stderr);
-  const stdoutFd = fs.openSync(paths.stdout, 'a', 0o600);
-  const stderrFd = fs.openSync(paths.stderr, 'a', 0o600);
+  const statusPath = paths.supervisor(number);
+  const warnings = [];
+  let timedOut = false;
+  let cancelled = false;
 
-  const child = spawn(binary, args, {
+  const supervisor = spawn(process.execPath, [SUPERVISOR], {
     cwd: record.cwd,
-    // Own process group so the whole tree can be signalled together. The
-    // monitor deliberately stays OUTSIDE this group so it survives to record
-    // the outcome after killing the child.
+    // Its own session and process group, which agy joins. The monitor stays
+    // outside it, so it survives to record the outcome.
     detached: true,
-    stdio: ['ignore', stdoutFd, stderrFd],
+    stdio: ['pipe', 'ignore', 'ignore'],
     env: process.env,
   });
   const exited = new Promise((resolve) => {
-    child.once('error', (error) => resolve({ code: null, signal: null, error }));
-    child.once('exit', (exitCode, exitSignal) => resolve({ code: exitCode, signal: exitSignal }));
+    supervisor.once('error', (error) => resolve({ code: null, signal: null, error }));
+    supervisor.once('exit', (code, signal) => resolve({ code, signal, error: null }));
   });
-  const agyStartedAt = child.pid ? startTimeOf(child.pid) : null;
+  supervisor.stdin.on('error', () => {});
+  supervisor.stdin.end(
+    JSON.stringify({
+      binary,
+      args,
+      cwd: record.cwd,
+      stdoutPath: paths.stdout,
+      stderrPath: paths.stderr,
+      statusPath,
+      cancelPath: paths.cancel,
+      graceMs: KILL_GRACE_MS,
+      deadlineAt,
+    }),
+  );
 
-  let timedOut = false;
-  let cancelled = false;
-  let teardown = null;
-  // Every way of stopping agy (deadline, cancel request, a signal to the
-  // monitor, an error in it) goes through the same teardown of its group.
+  const unreaped = () => Boolean(supervisor.pid) && supervisor.exitCode === null && supervisor.signalCode === null;
+  let stopRequested = false;
+  let stopBound = null;
+  let killedHere = false;
+  let incomplete = false;
+  let finishAttempt;
+  const finished = new Promise((resolve) => (finishAttempt = resolve));
   const stop = (why) => {
     if (why === 'timeout') timedOut = true;
     else cancelled = true;
-    teardown ??= child.pid
-      ? terminateGroup({ pgid: child.pid, pid: child.pid, startedAt: agyStartedAt, child }, { graceMs: KILL_GRACE_MS })
-      : Promise.resolve(null);
-    return teardown;
+    if (stopRequested) return finished;
+    stopRequested = true;
+    if (unreaped()) signalPid(supervisor.pid, 'SIGTERM');
+    // The supervisor finishes within the grace period plus the SIGKILL wait. If it
+    // has not, its group is killed from here, which is still safe while it is unreaped.
+    const boundMs = KILL_GRACE_MS + KILL_WAIT_MS + SUPERVISOR_SLACK_MS;
+    stopBound = setTimeout(() => {
+      if (!unreaped()) return;
+      warnings.push(`agy's supervisor had not stopped it ${Math.round(boundMs / 1000)}s after it was asked to; its process group was sent SIGKILL from the monitor`);
+      killedHere = true;
+      signalGroup(supervisor.pid, 'SIGKILL');
+    }, boundMs);
+    return finished;
   };
   activeAttempt = { stop };
 
-  const stored = writeRecord(record.repoKey, record.id, (current) => ({
-    ...current,
-    status: 'running',
-    startedAt: current.startedAt ?? new Date().toISOString(),
-    agyPid: child.pid ?? null,
-    agyPgid: child.pid ?? null,
-    agyStartedAt,
-    argv: args.map((arg) => (arg === prompt ? `<prompt:${record.promptBytes}b>` : arg)),
-  }));
-  // Settled or cancelled while agy was being started: stop it straight away.
-  if (!stored || isTerminal(stored.status) || cancelRequested(paths)) void stop('cancel');
-
-  const deadline = setTimeout(() => void stop('timeout'), Math.max(0, deadlineAt - Date.now()));
-  deadline.unref?.();
-
-  // The cancel path writes a request file; poll for it so a cancel issued while
-  // the monitor is mid-run is honored even if the signal is missed.
-  const cancelPoll = setInterval(() => {
-    if (cancelRequested(paths)) void stop('cancel');
-  }, 1000);
-  cancelPoll.unref?.();
-
-  const { code, signal } = await exited;
-  clearTimeout(deadline);
-  clearInterval(cancelPoll);
-  // Whatever is left in agy's process group is dealt with before the outcome is
-  // recorded and before this monitor can exit.
-  if (teardown) await teardown;
-  activeAttempt = null;
+  let deadline = null;
+  let cancelPoll = null;
   try {
-    fs.closeSync(stdoutFd);
-    fs.closeSync(stderrFd);
-  } catch {
-    /* already closed */
+    const supervisorStartedAt = supervisor.pid ? startTimeOf(supervisor.pid) : null;
+    const stored = writeRecord(record.repoKey, record.id, (current) => ({
+      ...current,
+      status: 'running',
+      startedAt: current.startedAt ?? new Date().toISOString(),
+      attempt: number,
+      supervisorPid: supervisor.pid ?? null,
+      supervisorStartedAt,
+      supervisorStatus: path.basename(statusPath),
+      agyPgid: supervisor.pid ?? null,
+      agyPid: null,
+      agyStartedAt: null,
+      argv: args.map((arg) => (arg === prompt ? `<prompt:${record.promptBytes}b>` : arg)),
+    }));
+    // Settled or cancelled while agy was being started: stop it straight away.
+    if (!stored || isTerminal(stored.status) || cancelRequested(paths)) void stop('cancel');
+
+    const armDeadline = () => {
+      const left = deadlineAt - Date.now();
+      deadline = setTimeout(left > MAX_TIMER_MS ? armDeadline : () => void stop('timeout'), Math.min(MAX_TIMER_MS, Math.max(0, left)));
+      deadline.unref?.();
+    };
+    armDeadline();
+    // The cancel path writes a request file; poll for it so a cancel issued while
+    // the monitor is mid-run is honored even if the signal is missed.
+    cancelPoll = setInterval(() => {
+      if (cancelRequested(paths)) void stop('cancel');
+    }, 1000);
+    cancelPoll.unref?.();
+
+    // Whatever is left in agy's process group is dealt with before the outcome
+    // is recorded and before this monitor can exit: the supervisor only exits
+    // once that is done.
+    const ended = await exited;
+    const status = readJson(statusPath) ?? {};
+    if (status.teardown?.reason === 'deadline') timedOut = true;
+    if (status.teardown?.reason === 'cancel') cancelled = true;
+    const code = status.exit?.code ?? null;
+    let signal = status.exit?.signal ?? null;
+    let spawnError = status.exit?.error ?? ended.error?.message ?? null;
+
+    // The group was sent SIGKILL: by the supervisor as the last step of stopping
+    // it, by this monitor because the supervisor did not finish, or by a
+    // supervisor that failed. Then it must be seen gone, or the job says not.
+    const groupKilled = status.teardown?.result === 'killed' || killedHere || Boolean(status.error);
+    if (status.error) warnings.push(`agy's supervisor failed: ${String(status.error).split('\n')[0]}`);
+    if (!status.exit && groupKilled) {
+      signal = 'SIGKILL'; // agy went with its group
+    } else if (!status.exit && status.agyPid && !ended.error) {
+      // The supervisor was killed from outside while agy ran: agy is left
+      // without it. It can still be stopped while its own identity holds.
+      warnings.push(`agy's supervisor exited unexpectedly (${ended.signal ?? `code ${ended.code}`}) while agy was running`);
+      const orphan = await terminateGroup({ pgid: supervisor.pid, pid: status.agyPid, startedAt: status.agyStartedAt ?? null }, { graceMs: KILL_GRACE_MS });
+      if (orphan.warning) warnings.push(orphan.warning);
+      if (!orphan.complete) incomplete = true;
+      signal = orphan.sent.at(-1) ?? ended.signal ?? null;
+    } else if (!status.exit && !status.teardown && !spawnError) {
+      spawnError = `agy's supervisor exited (${ended.signal ?? `code ${ended.code}`}) before starting agy`;
+    }
+    if (groupKilled && !(await waitGroupGone(supervisor.pid, KILL_WAIT_MS))) {
+      incomplete = true;
+      warnings.push(
+        `process group ${supervisor.pid} was still there ${Math.round(KILL_WAIT_MS / 1000)}s after SIGKILL; something agy started may still be running`,
+      );
+    }
+    if (cancelRequested(paths)) cancelled = true;
+
+    const stderr = readFrom(paths.stderr, stderrStart);
+    return {
+      record: stored ?? record,
+      code,
+      signal,
+      timedOut,
+      cancelled,
+      warnings,
+      incomplete,
+      stdout: readFrom(paths.stdout, stdoutStart),
+      stderr: spawnError ? `${stderr}${stderr && !stderr.endsWith('\n') ? '\n' : ''}${spawnError}\n` : stderr,
+    };
+  } catch (error) {
+    void stop('cancel');
+    await exited;
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+    clearInterval(cancelPoll);
+    clearTimeout(stopBound);
+    activeAttempt = null;
+    finishAttempt();
   }
-
-  if (cancelRequested(paths)) cancelled = true;
-
-  return {
-    record: stored ?? record,
-    code,
-    signal,
-    timedOut,
-    cancelled,
-    stdout: readFrom(paths.stdout, stdoutStart),
-    stderr: readFrom(paths.stderr, stderrStart),
-  };
 }
 
 function sizeOf(filePath) {
@@ -752,24 +837,122 @@ function readFrom(filePath, offset) {
 }
 
 // ---------------------------------------------------------------------------
+// What is left of a job
+
+/** Has this supervisor finished: agy exited by itself, or its group was stopped? */
+function supervisorFinished(status) {
+  if (!status) return false;
+  if (status.teardown) return status.teardown.result === 'emptied' || status.teardown.result === 'killed';
+  return Boolean(status.exit);
+}
+
+function supervisorStatusOf(record, file = record.supervisorStatus) {
+  return file ? readJson(path.join(jobPaths(record.repoKey, record.id).dir, file)) : null;
+}
+
+const liveness = (state) => (state === PROCESS.ALIVE ? 'running' : state === PROCESS.UNKNOWN ? 'unknown' : null);
+
+/**
+ * Whatever of a job's agy may still be running, as far as it can be identified:
+ * its supervisor, alive (or not inspectable) and not finished; or agy itself,
+ * by its recorded pid and start time, when its supervisor was killed from
+ * outside, and for jobs recorded before supervisors existed.
+ *
+ * @returns {{kind: 'supervisor'|'agy', pid: number, startedAt: string|null, pgid: number, state: 'running'|'unknown'}|null}
+ */
+export function survivorOf(record) {
+  if (Number.isInteger(record.supervisorPid) && record.supervisorPid > 1) {
+    const status = supervisorStatusOf(record);
+    if (supervisorFinished(status)) return null;
+    const startedAt = record.supervisorStartedAt ?? null;
+    const state = liveness(processState(record.supervisorPid, startedAt, { marker: startedAt ? null : SUPERVISOR_MARKER }));
+    if (state) return { kind: 'supervisor', pid: record.supervisorPid, startedAt, pgid: record.supervisorPid, state, statusFile: record.supervisorStatus };
+    if (status?.agyPid && !status.exit && !status.teardown) {
+      const orphan = liveness(status.agyStartedAt ? processState(status.agyPid, status.agyStartedAt) : PROCESS.GONE);
+      if (orphan) return { kind: 'agy', pid: status.agyPid, startedAt: status.agyStartedAt, pgid: record.supervisorPid, state: orphan };
+    }
+    return null;
+  }
+  if (Number.isInteger(record.agyPgid) && Number.isInteger(record.agyPid) && record.agyPid > 1) {
+    // Without a recorded start time an existing pid may be agy or a stranger: unknown.
+    const state = liveness(processState(record.agyPid, record.agyStartedAt ?? null));
+    if (state) return { kind: 'agy', pid: record.agyPid, startedAt: record.agyStartedAt ?? null, pgid: record.agyPgid, state };
+  }
+  return null;
+}
+
+/** A finished job, with whether agy is still running under it (`workload`). */
+export function withWorkload(record) {
+  if (!record?.survivor || !isTerminal(record.status)) return record;
+  return { ...record, workload: survivorOf(record)?.state ?? null };
+}
+
+/**
+ * Stop what is left of a job (see survivorOf). A supervisor stops its own group
+ * once the cancel request exists, which the caller has written; this waits for
+ * it to report back. agy without its supervisor is stopped here, only while its
+ * own identity holds.
+ */
+async function stopSurvivor(record, survivor, { graceMs }) {
+  if (survivor.kind !== 'supervisor') {
+    return terminateGroup({ pgid: survivor.pgid, pid: survivor.pid, startedAt: survivor.startedAt }, { graceMs });
+  }
+  const waitMs = graceMs + KILL_WAIT_MS + SUPERVISOR_SLACK_MS;
+  const giveUpAt = Date.now() + waitMs;
+  for (;;) {
+    const status = supervisorStatusOf(record, survivor.statusFile);
+    const sent = status?.teardown?.sent ?? [];
+    if (supervisorFinished(status) || !survivorOf(record)) {
+      if (status?.teardown?.result === 'killed' && !(await waitGroupGone(survivor.pgid, KILL_WAIT_MS))) {
+        return { sent, complete: false, warning: `process group ${survivor.pgid} was still there ${Math.round(KILL_WAIT_MS / 1000)}s after SIGKILL` };
+      }
+      return { sent, complete: true, warning: null };
+    }
+    if (Date.now() >= giveUpAt) {
+      return { sent, complete: false, warning: `agy's supervisor (pid ${survivor.pid}) had not reported stopping it after ${Math.round(waitMs / 1000)}s` };
+    }
+    await sleep(100);
+  }
+}
+
+const agyWas = (survivor) => (survivor.state === 'running' ? 'agy was still running' : 'agy may still have been running');
+
+function describeStop(stopped) {
+  if (stopped.warning) return `stopping it may not have finished: ${stopped.warning}`;
+  if (stopped.sent.length === 0) return 'it had finished by itself in the meantime, so nothing was signalled';
+  return `its process group was stopped (${stopped.sent.join(', then ')})`;
+}
+
+// ---------------------------------------------------------------------------
 // Cancelling and settling
 
 /**
- * Request cancellation. Writes the request first so it is durable, then nudges
- * the monitor if it can be shown to be the job's. With the monitor gone, stops
- * agy's process group itself (the same teardown the monitor uses, so only while
- * agy is identifiably the process that was started) and finalizes the record.
+ * Request cancellation. Writes the request first so it is durable: the monitor
+ * and agy's supervisor both watch for it. Then nudges the monitor if it can be
+ * shown to be the job's. With the monitor gone, waits for the supervisor to stop
+ * agy, then records the job as cancelled. A job that has already finished but
+ * was settled while agy was still running has that agy stopped too; its
+ * recorded outcome stays as it is.
  */
 export async function requestCancel(jobId, { graceMs = KILL_GRACE_MS } = {}) {
   const record = loadJob(jobId);
   if (!record) return { ok: false, reason: `no job found with id ${jobId}` };
+  const paths = jobPaths(record.repoKey, record.id);
+  const request = () => writeFileSecure(paths.cancel, `${new Date().toISOString()}\n`);
+
   if (isTerminal(record.status)) {
-    return { ok: false, reason: `job is already ${record.status}` };
+    // Only a job settled while agy was still running can have anything left to stop.
+    const survivor = record.survivor ? survivorOf(record) : null;
+    if (!survivor) return { ok: false, reason: `job is already ${record.status}` };
+    request();
+    const stopped = await stopSurvivor(record, survivor, { graceMs });
+    return {
+      ok: stopped.complete && stopped.sent.length > 0,
+      reason: `job was already settled as ${record.status}; ${agyWas(survivor)}, and ${describeStop(stopped)}. Its recorded outcome is unchanged`,
+    };
   }
 
-  const paths = jobPaths(record.repoKey, record.id);
-  writeFileSecure(paths.cancel, `${new Date().toISOString()}\n`);
-
+  request();
   switch (jobState(record)) {
     case JOB_STATE.ALIVE:
       signalPid(record.monitorPid, 'SIGTERM');
@@ -779,7 +962,7 @@ export async function requestCancel(jobId, { graceMs = KILL_GRACE_MS } = {}) {
       return {
         ok: true,
         reason:
-          'cancellation requested. The job monitor could not be inspected (process listing is unavailable here), so it was not signalled; it checks for the request every second',
+          'cancellation requested. The job monitor could not be inspected (process listing is unavailable here), so it was not signalled; it and agy\'s supervisor check for the request every second',
       };
 
     case JOB_STATE.LAUNCHING:
@@ -792,24 +975,17 @@ export async function requestCancel(jobId, { graceMs = KILL_GRACE_MS } = {}) {
 
     case JOB_STATE.DEAD:
     default: {
-      const teardown = await terminateGroup(
-        { pgid: record.agyPgid, pid: record.agyPid, startedAt: record.agyStartedAt ?? null },
-        { graceMs },
-      );
-      const signalled = teardown.sent.length > 0;
+      const survivor = survivorOf(record);
+      const stopped = survivor ? await stopSurvivor(record, survivor, { graceMs }) : null;
       const stored = finalizeJob(record.repoKey, record.id, {
         status: STATUS.CANCELLED,
-        reason: signalled
-          ? 'cancelled after its monitor had exited'
-          : 'cancelled after its monitor had exited; agy was already gone or could not be identified, so nothing was signalled',
+        reason: survivor ? 'cancelled after its monitor had exited' : 'cancelled after its monitor had exited; nothing of it could be identified as still running',
+        hint: null,
+        ...(stopped?.warning ? { warnings: [...(record.warnings ?? []), stopped.warning], teardownIncomplete: !stopped.complete } : {}),
       });
-      if (stored?.status !== STATUS.CANCELLED) return { ok: false, reason: `job is already ${stored?.status}` };
-      return {
-        ok: true,
-        reason: signalled
-          ? `job had no live monitor; its agy process group was stopped (${teardown.sent.join(', then ')}) and the record finalized as cancelled`
-          : 'job had no live monitor; record finalized as cancelled (no agy process left that could be identified)',
-      };
+      const recorded = stored?.status === STATUS.CANCELLED ? 'record finalized as cancelled' : `record already settled as ${stored?.status}`;
+      if (!stopped) return { ok: stored?.status === STATUS.CANCELLED, reason: `job had no live monitor, and nothing of it could be identified as still running; ${recorded}` };
+      return { ok: stopped.complete, reason: `job had no live monitor; ${agyWas(survivor)}, and ${describeStop(stopped)}; ${recorded}` };
     }
   }
 }
@@ -818,7 +994,8 @@ export async function requestCancel(jobId, { graceMs = KILL_GRACE_MS } = {}) {
  * Settle a job that nobody is running any more, so it cannot read "running"
  * forever:
  * - its monitor died without finalizing (machine reboot, SIGKILL): classified
- *   from whatever the logs captured;
+ *   from whatever the logs captured. If agy is still running then, that is
+ *   recorded with the outcome, and `cancel` stops it;
  * - its launch was interrupted before any monitor took it over: failed (or
  *   cancelled, if a cancel had been requested).
  * Anything else is returned unchanged. A job whose monitor cannot be inspected
@@ -833,10 +1010,20 @@ export function reconcile(record) {
 
 function settleDead(record) {
   const fromLogs = settledFromLogs(record);
+  const survivor = survivorOf(record);
   return finalizeJob(record.repoKey, record.id, (current) => {
     // Judged on this monitor; the monitor slot is written once, so this only guards records from before it.
     if (current.monitorPid !== record.monitorPid || (current.monitorStartedAt ?? null) !== (record.monitorStartedAt ?? null)) return null;
-    return fromLogs(current);
+    const fields = fromLogs(current);
+    if (!survivor) return fields;
+    return {
+      ...fields,
+      survivor: { kind: survivor.kind, pid: survivor.pid, pgid: survivor.pgid, state: survivor.state },
+      warnings: [
+        ...(fields.warnings ?? []),
+        `agy was still running when this job was settled: its monitor had exited, so this outcome is what the log held then. \`cancel ${record.id}\` stops agy`,
+      ],
+    };
   });
 }
 
@@ -960,7 +1147,7 @@ export function listJobs({ repoKey, all = false } = {}) {
   for (const key of keys) {
     for (const jobId of listJobIds(key)) {
       const record = readJob(key, jobId);
-      if (record) records.push(reconcile(record));
+      if (record) records.push(withWorkload(reconcile(record)));
     }
   }
   return records.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
@@ -971,7 +1158,7 @@ export function jobResult(record) {
   const stdout = readFileSafe(paths.stdout);
   const { result } = classifyOutcome({ stdout, stderr: readFileSafe(paths.stderr) });
   return {
-    record,
+    record: withWorkload(record),
     result,
     response: result?.response ?? null,
     structured: result?.structured_output ?? null,
@@ -983,7 +1170,7 @@ export function pruneJobs({ repoKey, olderThanMs, all = false }) {
   const cutoff = Date.now() - olderThanMs;
   let removed = 0;
   for (const record of listJobs({ repoKey, all })) {
-    if (!isTerminal(record.status)) continue;
+    if (!isTerminal(record.status) || record.workload) continue;
     const finished = Date.parse(record.finishedAt ?? record.createdAt);
     if (Number.isFinite(finished) && finished < cutoff) {
       fs.rmSync(jobPaths(record.repoKey, record.id).dir, { recursive: true, force: true });

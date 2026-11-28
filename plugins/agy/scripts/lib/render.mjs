@@ -28,11 +28,16 @@ export function humanDuration(ms) {
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
+/** For a job settled while agy was still running (see `withWorkload`). */
+const WORKLOAD_LABEL = { running: 'agy still running', unknown: 'agy may still be running' };
+
 export function statusLabel(record, now = Date.now()) {
   const base = STATUS_LABEL[record.status] ?? record.status;
   if (record.status === 'running' && isQuiet(record, undefined, now)) {
     return `${base} (quiet ${humanDuration(quietMs(record, now))})`;
   }
+  if (WORKLOAD_LABEL[record.workload]) return `${base} (${WORKLOAD_LABEL[record.workload]})`;
+  if (record.teardownIncomplete) return `${base} (processes may remain)`;
   return base;
 }
 
@@ -128,6 +133,9 @@ export function renderResult({ record, response, structured, stderr }) {
 
   for (const warning of record.warnings ?? []) {
     lines.push(`> warning: ${warning}`);
+  }
+  if (WORKLOAD_LABEL[record.workload]) {
+    lines.push(`> ${WORKLOAD_LABEL[record.workload]} under this job: \`cancel ${record.id}\` stops it.`);
   }
 
   if (record.kind === 'adversarial-review') {
