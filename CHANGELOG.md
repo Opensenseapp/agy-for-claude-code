@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-11-27)
 
 - **Fix: stopping a foreground run no longer stops the job.** A foreground (`--wait`, the default) run used to be the job's monitor, so a caller that sent it SIGTERM or SIGINT, such as a terminal tool hitting its time limit, cancelled the job, and a SIGKILL left agy running with nothing to record its result. Two long jobs ended `cancelled by request` at about 295 seconds this way, despite a 30- and a 45-minute `--timeout`. Every job now runs under its own detached monitor, outside the caller's process group and process tree, and a foreground run only waits for it. If the waiting process gets SIGTERM, SIGINT or SIGHUP, it prints the job id and the commands to wait for, fetch or cancel the job, and exits with code `4`; the job carries on. `cancel` and the `--timeout` deadline still stop a job. Finished runs print the same output with the same exit codes as before.
 - **New `wait <job-id>` command.** `wait` blocks until a job finishes, then prints exactly what `result` prints and exits as a foreground run would. It gives up after `--timeout`, 150 seconds by default, so one call stays under the roughly 180 seconds after which Claude Code moves a Bash call to the background. It then reports that the job is still running, how long it has run and where its log is, and exits with code `3`, leaving the job alone. It works from any directory, and a job whose monitor has died is reported as such instead of being waited on. The `--background` launch message and the duplicate-job message now point at `wait`.
