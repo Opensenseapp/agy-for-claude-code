@@ -114,6 +114,20 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" wait <job-id> [--timeout 
 node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" task --schema answer.schema.json --prompt-stdin < question.md
 ```
 
+## Using agy as a Codex review fallback
+
+If a Codex review cannot run (its usage limit is reached, say), the same bounded review prompt file can go to agy with a one-line swap. Launch it in the background, then wait in short calls:
+
+```bash
+AGY="$(ls -d ~/.claude/plugins/cache/agy-for-claude-code/agy/* | tail -1)/scripts/agy-companion.mjs"
+node "$AGY" task --prompt-stdin --read-only --background --label codex-fallback < prompt.md
+node "$AGY" wait <job-id>   # repeat while it exits with code 3 (still running)
+```
+
+The path is spelled out because another plugin's agent has its own `CLAUDE_PLUGIN_ROOT`. Keep the prompt file bounded, as you would for Codex: name the files or the diff to review and say "review only, change nothing".
+
+`--read-only` is advisory: agy keeps its tools, so it can read the repository, and is only asked not to modify anything. `--no-tools` is the hard boundary: agy can then read nothing but the prompt, so the prompt has to include the diff or code itself. For a review of your working change, `/agy:review` builds that packet for you and runs with no tools by default. Add `--schema <file>` if the caller needs the findings in a fixed JSON shape.
+
 ## How the review model is chosen
 
 `/agy:review` and `/agy:adversarial-review` pick their model in this order:
@@ -153,6 +167,7 @@ Job records, including prompts, diffs and responses, are kept locally under `~/.
 | "quota reached" / `RESOURCE_EXHAUSTED` | Your Antigravity quota is used up. Reviews that chose Carbon 4 automatically retry on agy's default model; otherwise wait for the reset shown in the message. |
 | "the change is too large to review" | The packet is over 300 KB. Narrow it with `--paths a.js,b.js` or `--base <ref>`. |
 | A job stays `running` | Check it with `/agy:status`. Stop it with `/agy:cancel <id>`. |
+| "Stopped waiting for … job", exit code 4 | The waiting command was stopped, not the job. Run the `wait` command it printed, or fetch the output later with `/agy:result <id>`. |
 
 ## Updating
 

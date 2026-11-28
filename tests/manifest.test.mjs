@@ -198,6 +198,15 @@ describe('getting started', () => {
     assert.doesNotMatch(readme, /\]\(https:\/\/antigravity\.google\/\)/);
   });
 
+  test('README shows agy as a drop-in Codex review fallback', () => {
+    assert.match(readme, /^## Using agy as a Codex review fallback$/m);
+    const section = readme.slice(readme.indexOf('## Using agy as a Codex review fallback'));
+    assert.match(section, /task --prompt-stdin --read-only --background --label \S+ < prompt\.md/);
+    assert.match(section, /wait <job-id>/);
+    assert.match(section, /`--read-only` is advisory/);
+    assert.match(section, /`--no-tools` is the hard boundary/);
+  });
+
   test('README covers updating, uninstalling and giving feedback', () => {
     assert.match(readme, /^## Updating$/m);
     assert.match(readme, /\/plugin uninstall agy@agy-for-claude-code/);
