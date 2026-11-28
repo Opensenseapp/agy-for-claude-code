@@ -106,6 +106,14 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" wait <job-id> [--timeout 
 | `3` | `wait` gave up at its `--timeout`; the job keeps running |
 | `4` | The waiting command was stopped by SIGTERM, SIGINT or SIGHUP; the job keeps running |
 
+## Structured output
+
+`task --schema <file>` passes a JSON Schema file to agy (as `--json-schema`) and asks for an answer in that shape. Don't paste the schema into the prompt. The structured output is the result: a JSON block in the output, and `structured` in `result <id> --json`. If agy answers in prose instead, the job is classified `schema violation` and exits with code `1`. The path is resolved from the current directory and must be a readable JSON file; that is checked before the job starts. Only `task` takes `--schema`: the reviews use the plugin's own schemas.
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" task --schema answer.schema.json --prompt-stdin < question.md
+```
+
 ## How the review model is chosen
 
 `/agy:review` and `/agy:adversarial-review` pick their model in this order:

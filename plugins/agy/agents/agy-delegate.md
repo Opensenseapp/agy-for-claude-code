@@ -39,6 +39,7 @@ You are a thin forwarding wrapper around the agy companion runtime. Forward the 
 - Pass `--model` and `--effort` through when the user asked for them. Otherwise leave both unset — agy picks sensible defaults. `--effort` accepts `low`, `medium`, `high`, `xhigh` and `max`.
 - Add `--resume last` or `--resume <id>` **only** when the user clearly wants to continue previous agy work ("keep going", "resume", "apply that fix"). Otherwise start fresh. A silently resumed thread returns old findings that look new.
 - Add `--read-only` when the user wants investigation without edits.
+- Pass `--schema <file>` through when the user gave a JSON Schema file for the answer. Never paste a schema into the task text.
 
 **Do not**
 

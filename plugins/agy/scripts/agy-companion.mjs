@@ -92,6 +92,12 @@ Tool access:
   --with-tools   (review)    Let review read beyond the packet. Drops review's
                              default no-tool guarantee.
 
+task flags:
+  --schema <file>            A JSON Schema file, passed to agy as --json-schema.
+                             The structured output is the result (a JSON block;
+                             "structured" with result --json). A prose answer is
+                             classified "schema violation" (exit code 1).
+
 review and adversarial-review flags:
   --base <ref>               Review <ref>...HEAD instead of the working tree
   --paths a.js,b.js          Narrow the packet
@@ -321,9 +327,29 @@ async function buildRequest(kind, flags, positionals, ctx) {
           readOnly: Boolean(flags['read-only']),
         }),
         tools: !flags['no-tools'],
-        schemaPath: flags.schema ?? null,
+        schemaPath: flags.schema !== undefined ? schemaFile(flags.schema, ctx.cwd) : null,
       };
   }
+}
+
+/**
+ * `task --schema <file>`: resolved against the working directory and checked
+ * before a job starts, so a mistyped path cannot spend a run.
+ */
+function schemaFile(file, cwd) {
+  const absolute = path.resolve(cwd, file);
+  let text;
+  try {
+    text = fs.readFileSync(absolute, 'utf8');
+  } catch (error) {
+    throw new UsageError(`--schema ${file} cannot be read (${error.code ?? error.message})`, 'pass the path of a JSON Schema file');
+  }
+  try {
+    JSON.parse(text);
+  } catch {
+    throw new UsageError(`--schema ${file} is not valid JSON`, 'pass the path of a JSON Schema file');
+  }
+  return absolute;
 }
 
 const REVIEW_KINDS = new Set(['review', 'adversarial-review']);

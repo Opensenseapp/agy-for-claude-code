@@ -47,6 +47,7 @@ The subagent is a forwarder, not an orchestrator: one `task` launch, `wait` unti
 | `--effort low\|medium\|high\|xhigh\|max` | the user asked for a reasoning level. With a Carbon 4 model, effort picks the Carbon variant, which only offers low, medium and high |
 | `--resume last\|<id>` | the user is continuing previous agy work |
 | `--label <text>` | a short handle for `status` output |
+| `--schema <file>` | the user wants the answer in a given JSON shape and named a JSON Schema file. agy gets it as `--json-schema`; the structured output is the result, and a prose answer comes back as `schema violation`. Never paste a schema into the task text |
 | `--timeout <30s\|10m\|1h>` | on `task`: the default 30-minute job deadline is wrong for this task. Not for `wait` |
 
 Leave `--model` and `--effort` unset unless asked. Reviews choose their own model (Carbon 4 high when the account has it), and the companion explains its choice.

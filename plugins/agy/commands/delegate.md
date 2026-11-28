@@ -1,6 +1,6 @@
 ---
 description: Delegate a task to the Antigravity CLI (agy) — implementation, diagnosis, or a second opinion
-argument-hint: "[--background|--wait] [--read-only] [--resume last|<id>] [--model <id>] [--effort low|medium|high|xhigh|max] <what agy should do>"
+argument-hint: "[--background|--wait] [--read-only] [--resume last|<id>] [--model <id>] [--effort low|medium|high|xhigh|max] [--schema <file>] <what agy should do>"
 allowed-tools: Bash(node:*), Agent
 ---
 
@@ -15,7 +15,7 @@ Execution mode:
 
 - `--background` runs the subagent in the background; `--wait` runs it in the foreground. Default to foreground for a small, clearly bounded request, and background for anything open-ended or long-running. Either way the subagent waits for the job to finish.
 - These two are Claude-side execution flags. Do not pass them through as part of the task text.
-- `--model`, `--effort`, `--resume`, `--read-only`, and `--no-tools` are runtime flags. Preserve them for the forwarded call, but keep them out of the natural-language task text.
+- `--model`, `--effort`, `--resume`, `--read-only`, `--no-tools`, and `--schema <file>` are runtime flags. Preserve them for the forwarded call, but keep them out of the natural-language task text.
 
 Rules:
 

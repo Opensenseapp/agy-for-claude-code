@@ -119,3 +119,47 @@ describe('output hygiene', () => {
     }
   });
 });
+
+describe('task --schema', () => {
+  const ROOT = fileURLToPath(new URL('..', import.meta.url));
+  const schemaFile = () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-schema-')), 'answer.schema.json');
+    fs.writeFileSync(file, JSON.stringify({ type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] }));
+    return file;
+  };
+
+  test('passes the schema to agy and puts the structured output in the result', () => {
+    const schema = schemaFile();
+    const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-log-')), 'calls.jsonl');
+    const result = companion(['task', '--schema', schema, 'answer in JSON'], {
+      env: { FAKE_AGY_LOG: log, FAKE_AGY_STRUCTURED: JSON.stringify({ answer: '42' }) },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /succeeded/);
+    assert.match(result.stdout, /```json\n\{\n {2}"answer": "42"\n\}\n```/);
+    const call = fs.readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).find((argv) => argv.includes('-p'));
+    assert.equal(call[call.indexOf('--json-schema') + 1], schema);
+  });
+
+  test('a prose answer to a schema is classified as a schema violation', () => {
+    const result = companion(['task', '--schema', schemaFile(), 'answer in JSON']);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stdout, /schema violation/);
+  });
+
+  test('a schema path that is missing or not JSON is a usage error before any job starts', () => {
+    const notJson = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-schema-')), 'bad.json');
+    fs.writeFileSync(notJson, 'not json');
+    for (const file of ['no-such.schema.json', notJson]) {
+      const result = companion(['task', '--schema', file, 'x']);
+      assert.equal(result.status, 2, `${file}: ${result.stdout}`);
+      assert.match(result.stderr, /--schema/);
+    }
+  });
+
+  test('--help, the README and the runtime skill document --schema', () => {
+    assert.match(companion(['--help']).stdout, /--schema <file>/);
+    assert.match(fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8'), /--schema <file>/);
+    assert.match(fs.readFileSync(path.join(ROOT, 'plugins/agy/skills/agy-cli-runtime/SKILL.md'), 'utf8'), /--schema <file>/);
+  });
+});
