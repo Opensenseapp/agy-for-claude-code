@@ -103,6 +103,31 @@ describe('agent and skills', () => {
   });
 });
 
+describe('forwarders launch in the background and wait in short calls', () => {
+  // Claude Code moves a Bash call to the background after about 180 s, so a
+  // forwarder built as one long foreground call returns "still running" instead
+  // of the result.
+  const read = (relative) => fs.readFileSync(path.join(PLUGIN_DIR, relative), 'utf8');
+
+  for (const file of ['agents/agy-delegate.md', 'skills/agy-cli-runtime/SKILL.md']) {
+    test(`${file} launches task once with --background, then calls wait until it finishes`, () => {
+      const text = read(file);
+      assert.match(text, /agy-companion\.mjs" task --background --prompt-stdin/);
+      assert.match(text, /agy-companion\.mjs" wait <job-id>/);
+      assert.match(text, /180 seconds/);
+      assert.match(text, /exit code `3`/);
+      assert.match(text, /[Nn]ever launch twice/);
+      assert.doesNotMatch(text, /exactly \*\*one\*\* Bash call|One `task` invocation, return stdout/);
+    });
+  }
+
+  test('/agy:delegate no longer promises a single Bash call', () => {
+    const text = read('commands/delegate.md');
+    assert.doesNotMatch(text, /exactly one Bash call/);
+    assert.match(text, /`wait`/);
+  });
+});
+
 describe('review findings schema', () => {
   const schema = readJson('plugins/agy/schemas/review-findings.schema.json');
 

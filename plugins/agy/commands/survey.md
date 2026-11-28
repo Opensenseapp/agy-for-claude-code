@@ -18,7 +18,7 @@ AGY_PROMPT_<random>
 
 Replace `<random>` with a new random suffix for every call (12 random hex digits, say) and use it on both lines. Make sure no line of the text is exactly the delimiter; if one is, pick another suffix. A line equal to the delimiter would end the heredoc early, and the shell would run the rest of the text as commands. Keep the delimiter quoted, so the shell expands nothing inside it.
 
-Add `--background` when the repo is large; a survey is the most likely command to run long. Add `--add-dir <path>` for directories outside the repo root that the question depends on.
+Add `--background` when the repo is large; a survey is the most likely command to run long. Then wait for the job id it prints with `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" wait <job-id>`. Each call returns within 150 seconds; exit code `3` means the survey is still running, so call it again. Add `--add-dir <path>` for directories outside the repo root that the question depends on.
 
 Good fits: "how does authentication flow from the edge to the database", "which modules would a change to the job runner touch", "where is retry logic implemented and do the implementations agree".
 
