@@ -17,6 +17,7 @@ import {
   claimJob,
   createJob,
   DEFAULT_TIMEOUT_MS,
+  DEFAULT_WAIT_MS,
   findDuplicate,
   isTerminal,
   jobResult,
@@ -32,7 +33,7 @@ import {
 } from './lib/jobs.mjs';
 import { validateMediaPaths } from './lib/media.mjs';
 import { STATUS } from './lib/outcome.mjs';
-import { jobPaths, newJobId, repoKeyFor, writeFileSecure } from './lib/paths.mjs';
+import { assertJobId, jobPaths, newJobId, repoKeyFor, writeFileSecure } from './lib/paths.mjs';
 import { agyDefaultModelId, applyEffort, listModels, resolveReviewModel, resolveTaskModel } from './lib/models.mjs';
 import {
   adversarialReviewPrompt,
@@ -42,7 +43,7 @@ import {
   reviewPrompt,
   surveyPrompt,
 } from './lib/prompts.mjs';
-import { renderDetached, renderDoctor, renderResult, renderStatusTable } from './lib/render.mjs';
+import { renderDetached, renderDoctor, renderResult, renderStatusTable, renderStillRunning } from './lib/render.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 const PLUGIN_ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -61,6 +62,11 @@ Commands:
   survey <question>          Long-context architecture pass over the repo
   status [--all] [--json]    List jobs
   result <job-id> [--json]   Show a job's output
+  wait <job-id> [--timeout 150s] [--json]
+                             Block until a job finishes, then print what result
+                             prints. Gives up after --timeout (default 150s, under
+                             the ~180 s after which Claude Code backgrounds a Bash
+                             call) with exit code 3, leaving the job running
   cancel <job-id|--all>      Cancel a running job
   prune [--older-than 7d]    Delete finished job records
 
@@ -95,6 +101,7 @@ Exit codes:
   0  the job succeeded (or produced output despite a denied tool)
   1  the job failed, was denied, timed out or was cancelled; or an error
   2  usage error
+  3  wait gave up at its --timeout; the job keeps running
   4  the waiting process was stopped by a signal; the job keeps running
 `;
 
@@ -103,6 +110,8 @@ const EXIT = {
   OK: 0,
   FAILED: 1,
   USAGE: 2,
+  /** `wait` reached its own timeout; the job keeps running. */
+  STILL_RUNNING: 3,
   /** The waiting process was stopped (SIGTERM, SIGINT, SIGHUP); the job keeps running. */
   DETACHED: 4,
 };
@@ -155,6 +164,8 @@ async function main() {
       return status(flags);
     case 'result':
       return showResult(flags, positionals);
+    case 'wait':
+      return waitCommand(flags, positionals);
     case 'cancel':
       return cancel(flags, positionals);
     case 'prune':
@@ -408,7 +419,7 @@ async function runKind(kind, flags, positionals) {
       fs.rmSync(jobPaths(record.repoKey, record.id).dir, { recursive: true, force: true });
       process.stdout.write(
         `An identical ${kind} job is already running: ${duplicate.id}\n` +
-          `Check it with \`result ${duplicate.id}\`, or pass --force-new to run another.\n`,
+          `Wait for it with \`wait ${duplicate.id}\`, check it with \`result ${duplicate.id}\`, or pass --force-new to run another.\n`,
       );
       return 0;
     }
@@ -418,7 +429,7 @@ async function runKind(kind, flags, positionals) {
       fs.rmSync(jobPaths(record.repoKey, record.id).dir, { recursive: true, force: true });
       process.stdout.write(
         `An identical ${kind} job was claimed moments ago${claim.owner?.jobId ? `: ${claim.owner.jobId}` : ''}.\n` +
-          `Pass --force-new to run another anyway.\n`,
+          `${claim.owner?.jobId ? `Wait for it with \`wait ${claim.owner.jobId}\`, or pass` : 'Pass'} --force-new to run another anyway.\n`,
       );
       return 0;
     }
@@ -441,7 +452,8 @@ async function runKind(kind, flags, positionals) {
   if (background) {
     process.stdout.write(
       `Started ${kind} job \`${record.id}\` in the background.\n` +
-        `Check progress with \`status\`, fetch output with \`result ${record.id}\`.\n`,
+        `Wait for it with \`wait ${record.id}\` (each call returns within ${Math.round(DEFAULT_WAIT_MS / 1000)}s; repeat while it is still running), ` +
+        `check progress with \`status\`, or fetch output with \`result ${record.id}\`.\n`,
     );
     return 0;
   }
@@ -524,11 +536,23 @@ async function waitAndReport(jobId, { timeoutMs, json, guard = detachGuard() }) 
       return EXIT.FAILED;
     }
 
+    case 'timeout':
+      process.stdout.write(
+        json
+          ? `${JSON.stringify(stillRunningPayload(outcome), null, 2)}\n`
+          : `${renderStillRunning(outcome.record, { waitedMs: outcome.waitedMs, logs: logsOf(outcome.record), commands: nextCommands(jobId) })}\n`,
+      );
+      return EXIT.STILL_RUNNING;
+
     case 'interrupted': {
       // The caller may already be gone (a closed terminal): a failed write must
       // not turn into a crash report.
       process.stdout.on('error', () => {});
-      process.stdout.write(`${renderDetached(outcome.record, { signal: guard.signal.reason, commands: nextCommands(jobId) })}\n`);
+      process.stdout.write(
+        json
+          ? `${JSON.stringify({ ...stillRunningPayload(outcome), stoppedBy: guard.signal.reason ?? null }, null, 2)}\n`
+          : `${renderDetached(outcome.record, { signal: guard.signal.reason, commands: nextCommands(jobId) })}\n`,
+      );
       return EXIT.DETACHED;
     }
 
@@ -539,6 +563,44 @@ async function waitAndReport(jobId, { timeoutMs, json, guard = detachGuard() }) 
         'ids are indexed globally, so this means the record was pruned or never created',
       );
   }
+}
+
+function logsOf(record) {
+  const paths = jobPaths(record.repoKey, record.id);
+  return { stdout: paths.stdout, stderr: paths.stderr };
+}
+
+/** `wait --json` for a job that has not finished: what it is doing and how to pick it up. */
+function stillRunningPayload({ record, waitedMs }) {
+  const started = Date.parse(record?.startedAt ?? record?.createdAt);
+  return {
+    stillRunning: true,
+    id: record?.id ?? null,
+    kind: record?.kind ?? null,
+    status: record?.status ?? null,
+    waitedMs,
+    elapsedMs: Number.isFinite(started) ? Date.now() - started : null,
+    logs: record ? logsOf(record) : null,
+    commands: record ? nextCommands(record.id) : null,
+  };
+}
+
+/**
+ * `wait <job-id>`: block until the job is terminal and print what `result`
+ * prints, or give up at --timeout without touching the job.
+ */
+async function waitCommand(flags, positionals) {
+  const jobId = positionals[0];
+  if (!jobId) throw new UsageError('a job id is required', 'run `status` to list job ids');
+  assertJobId(jobId);
+  if (!loadJob(jobId)) {
+    throw new UsageError(
+      `no job found with id ${jobId}`,
+      'ids are indexed globally, so this means the record was pruned or never created',
+    );
+  }
+  const timeoutMs = flags.timeout !== undefined ? parseDuration(flags.timeout) : DEFAULT_WAIT_MS;
+  return waitAndReport(jobId, { timeoutMs, json: Boolean(flags.json) });
 }
 
 function status(flags) {
@@ -571,7 +633,7 @@ function showResult(flags, positionals) {
 
   const settled = reconcile(record);
   if (!isTerminal(settled.status)) {
-    process.stdout.write(`Job \`${settled.id}\` is still ${settled.status}. Check back with \`status\`.\n`);
+    process.stdout.write(`Job \`${settled.id}\` is still ${settled.status}. Check back with \`status\`, or wait for it with \`wait ${settled.id}\`.\n`);
     return 0;
   }
 

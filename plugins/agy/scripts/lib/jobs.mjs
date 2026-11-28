@@ -46,6 +46,11 @@ const COMPANION = path.resolve(fileURLToPath(new URL('../agy-companion.mjs', imp
 const MONITOR_MARKER = 'agy-companion.mjs';
 
 export const DEFAULT_TIMEOUT_MS = 30 * 60_000;
+/**
+ * How long `wait` blocks by default. Claude Code moves a Bash call to the
+ * background after about 180 s, so a single `wait` call stays well under that.
+ */
+export const DEFAULT_WAIT_MS = 150_000;
 export const DEFAULT_STALL_MS = Number(process.env.AGY_STALL_MS ?? 600_000);
 export const DEFAULT_DEDUP_WINDOW_MS = Number(process.env.AGY_DEDUP_WINDOW_MS ?? 300_000);
 

@@ -86,6 +86,26 @@ Examples:
 /agy:research "current guidance on SameSite cookie defaults"
 ```
 
+## Long-running jobs
+
+Commands wait for their result by default. Every job runs under its own monitor process, so if the waiting command is stopped (a terminal tool's time limit, Ctrl-C, a closed terminal), the job keeps running: the command prints the job id with the commands to pick it up again and exits with code `4`. Only `/agy:cancel` or the job's `--timeout` (default 30 minutes) stops a job.
+
+To wait in short steps instead, start with `--background` and then wait for the id it prints. Inside Claude Code that is the call below; from a terminal, use the full command that the still-running and stopped-waiting messages print.
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" wait <job-id> [--timeout 150s] [--json]
+```
+
+`wait` returns as soon as the job finishes, printing exactly what `result` prints, with the same exit code a foreground run would give. Otherwise it gives up after `--timeout`, by default 150 seconds, which keeps one call under the roughly 180 seconds after which Claude Code moves a Bash call to the background. Then it says the job is still running, how long it has run and where its log is, and exits with code `3`; run it again. It never changes the job. A job whose monitor has died is reported as such and settled from its logs instead of being waited on.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | The job succeeded, or produced output despite a denied tool |
+| `1` | The job failed, was denied, timed out or was cancelled; or an error |
+| `2` | Usage error |
+| `3` | `wait` gave up at its `--timeout`; the job keeps running |
+| `4` | The waiting command was stopped by SIGTERM, SIGINT or SIGHUP; the job keeps running |
+
 ## How the review model is chosen
 
 `/agy:review` and `/agy:adversarial-review` pick their model in this order:

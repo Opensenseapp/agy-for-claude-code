@@ -164,6 +164,17 @@ function nextSteps(commands) {
   ];
 }
 
+/** Printed when `wait` reaches its own timeout: the job is untouched. */
+export function renderStillRunning(record, { waitedMs, logs, commands, now = Date.now() }) {
+  const started = Date.parse(record.startedAt ?? record.createdAt);
+  const elapsed = Number.isFinite(started) ? humanDuration(now - started) : 'an unknown time';
+  return [
+    `Job \`${record.id}\` (${record.kind}) is still ${statusLabel(record, now)} after a ${humanDuration(waitedMs)} wait; it has been running for ${elapsed}. Nothing was changed.`,
+    `- Its log: \`${logs.stdout}\` (stderr: \`${logs.stderr}\`)`,
+    ...nextSteps(commands),
+  ].join('\n');
+}
+
 /** Printed when the waiting process is told to stop: the job itself carries on. */
 export function renderDetached(record, { signal, commands }) {
   const what = record ? `${record.kind} job \`${record.id}\`` : 'the job';
