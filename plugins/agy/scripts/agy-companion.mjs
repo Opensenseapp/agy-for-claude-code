@@ -11,23 +11,24 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { parseDuration, parseFlags, UsageError, validateFlags } from './lib/args.mjs';
-import { agyModels, agyVersion, resolveAgyBinary } from './lib/agy.mjs';
+import { agyModels, agyVersion, assertPromptSize, resolveAgyBinary } from './lib/agy.mjs';
 import { buildDiffPacket, resolveRepoRoot } from './lib/git.mjs';
 import {
   claimJob,
   createJob,
   DEFAULT_TIMEOUT_MS,
-  executeJob,
   findDuplicate,
   isTerminal,
   jobResult,
+  launchMonitor,
   listJobs,
   loadJob,
-  patchJob,
   pruneJobs,
   reconcile,
   requestCancel,
+  runMonitor,
   spawnMonitor,
+  waitForJob,
 } from './lib/jobs.mjs';
 import { validateMediaPaths } from './lib/media.mjs';
 import { STATUS } from './lib/outcome.mjs';
@@ -41,9 +42,9 @@ import {
   reviewPrompt,
   surveyPrompt,
 } from './lib/prompts.mjs';
-import { startTimeOf } from './lib/process.mjs';
-import { renderDoctor, renderResult, renderStatusTable } from './lib/render.mjs';
+import { renderDetached, renderDoctor, renderResult, renderStatusTable } from './lib/render.mjs';
 
+const SELF = fileURLToPath(import.meta.url);
 const PLUGIN_ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const REVIEW_SCHEMA = path.join(PLUGIN_ROOT, 'schemas', 'review-findings.schema.json');
 const ADVERSARIAL_SCHEMA = path.join(PLUGIN_ROOT, 'schemas', 'adversarial-review.schema.json');
@@ -64,7 +65,10 @@ Commands:
   prune [--older-than 7d]    Delete finished job records
 
 Common flags:
-  --background | --wait      Run detached, or block until done (default: wait)
+  --background | --wait      Return at once, or wait for the result (default: wait).
+                             Either way the job runs under its own monitor: if a
+                             waiting run is stopped (SIGTERM, SIGINT, SIGHUP), the
+                             job keeps running and the waiter exits with code 4.
   --model <id>  --effort <low|medium|high|xhigh|max>
   --resume last|<conversation-id>   Continue a previous agy conversation
   --add-dir <path>           Extra directory agy may access (repeatable)
@@ -86,7 +90,22 @@ review and adversarial-review flags:
   --base <ref>               Review <ref>...HEAD instead of the working tree
   --paths a.js,b.js          Narrow the packet
   --include-untracked        Inline untracked file contents
+
+Exit codes:
+  0  the job succeeded (or produced output despite a denied tool)
+  1  the job failed, was denied, timed out or was cancelled; or an error
+  2  usage error
+  4  the waiting process was stopped by a signal; the job keeps running
 `;
+
+/** Exit codes. 0 and 1 follow the job's outcome; the others mean it is still running. */
+const EXIT = {
+  OK: 0,
+  FAILED: 1,
+  USAGE: 2,
+  /** The waiting process was stopped (SIGTERM, SIGINT, SIGHUP); the job keeps running. */
+  DETACHED: 4,
+};
 
 async function main() {
   const [subcommand, ...rest] = process.argv.slice(2);
@@ -96,10 +115,16 @@ async function main() {
     return 0;
   }
 
-  // Hidden: the per-job monitor re-enters here as a detached process.
+  // Hidden: the per-job monitor re-enters here as a detached process, started
+  // through `__launch` so that it has no parent but init.
+  if (subcommand === '__launch') {
+    const [repoKey, jobId] = rest;
+    process.stdout.write(`${launchMonitor(repoKey, jobId)}\n`);
+    return 0;
+  }
   if (subcommand === '__monitor') {
     const [repoKey, jobId] = rest;
-    await executeJob(repoKey, jobId);
+    await runMonitor(repoKey, jobId);
     return 0;
   }
 
@@ -365,11 +390,20 @@ async function runKind(kind, flags, positionals) {
     return 0;
   }
 
+  // Checked here, before any record exists: the monitor would otherwise hit it
+  // and the job would end as a failure with a less useful message.
+  assertPromptSize(spec.prompt);
+
+  // From here on a job exists. In the foreground, a signal (the caller's
+  // command timeout, Ctrl-C, a closed terminal) only ends the wait, including
+  // one that lands while the monitor is still being launched.
+  const guard = background ? null : detachGuard();
   let record = createJob(spec);
 
   if (!flags['force-new']) {
     const duplicate = findDuplicate(record.repoKey, record.fingerprint);
     if (duplicate) {
+      guard?.release();
       // Drop the record we just created so it cannot masquerade as a real job.
       fs.rmSync(jobPaths(record.repoKey, record.id).dir, { recursive: true, force: true });
       process.stdout.write(
@@ -380,6 +414,7 @@ async function runKind(kind, flags, positionals) {
     }
     const claim = claimJob(record);
     if (!claim.claimed) {
+      guard?.release();
       fs.rmSync(jobPaths(record.repoKey, record.id).dir, { recursive: true, force: true });
       process.stdout.write(
         `An identical ${kind} job was claimed moments ago${claim.owner?.jobId ? `: ${claim.owner.jobId}` : ''}.\n` +
@@ -393,8 +428,17 @@ async function runKind(kind, flags, positionals) {
     writeFileSecure(jobPaths(record.repoKey, record.id).packet, request.packet.packet);
   }
 
+  // Foreground and background start the job the same way: under its own
+  // detached monitor. A foreground run then only waits on the record, so a
+  // caller that stops waiting never stops the job.
+  try {
+    record = await spawnMonitor(record);
+  } catch (error) {
+    guard?.release();
+    throw error;
+  }
+
   if (background) {
-    record = spawnMonitor(record);
     process.stdout.write(
       `Started ${kind} job \`${record.id}\` in the background.\n` +
         `Check progress with \`status\`, fetch output with \`result ${record.id}\`.\n`,
@@ -402,12 +446,99 @@ async function runKind(kind, flags, positionals) {
     return 0;
   }
 
-  patchJob(record.id, { monitorPid: process.pid, monitorStartedAt: startTimeOf(process.pid) });
-  const finished = await executeJob(record.repoKey, record.id);
-  process.stdout.write(`${renderResult(jobResult(finished))}\n`);
-  return isTerminal(finished.status) && finished.status !== STATUS.SUCCEEDED && finished.status !== STATUS.PARTIAL_DENIED
-    ? 1
-    : 0;
+  return waitAndReport(record.id, { timeoutMs: null, json: false, guard });
+}
+
+/** Exit code for a finished job: 0 for usable output, 1 otherwise. */
+function exitCodeFor(record) {
+  return isTerminal(record.status) && record.status !== STATUS.SUCCEEDED && record.status !== STATUS.PARTIAL_DENIED
+    ? EXIT.FAILED
+    : EXIT.OK;
+}
+
+/** Print a finished job exactly as `result` does. */
+function printFinished(record, { json = false } = {}) {
+  const payload = jobResult(record);
+  process.stdout.write(json ? `${JSON.stringify(payload, null, 2)}\n` : `${renderResult(payload)}\n`);
+}
+
+/** A runnable command line for this companion, e.g. `node "/…/agy-companion.mjs" wait <id>`. */
+function selfCommand(...args) {
+  const quoted = /["$`\\]/.test(SELF) ? `'${SELF.replace(/'/g, `'\\''`)}'` : `"${SELF}"`;
+  return ['node', quoted, ...args].join(' ');
+}
+
+function nextCommands(jobId) {
+  return {
+    wait: selfCommand('wait', jobId),
+    result: selfCommand('result', jobId),
+    cancel: selfCommand('cancel', jobId),
+  };
+}
+
+const DETACH_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+
+/** Turn SIGTERM, SIGINT and SIGHUP into "stop waiting" while it is installed. */
+function detachGuard() {
+  const controller = new AbortController();
+  const handlers = DETACH_SIGNALS.map((name) => [name, () => controller.abort(name)]);
+  for (const [name, handler] of handlers) process.on(name, handler);
+  return {
+    signal: controller.signal,
+    release: () => {
+      for (const [name, handler] of handlers) process.off(name, handler);
+    },
+  };
+}
+
+/**
+ * Wait for a job and print its result. If this process is told to stop while
+ * waiting, it stops waiting, says how to pick the job up again, and leaves the
+ * job alone.
+ */
+async function waitAndReport(jobId, { timeoutMs, json, guard = detachGuard() }) {
+  let outcome;
+  try {
+    outcome = await waitForJob(jobId, { timeoutMs, signal: guard.signal });
+  } finally {
+    guard.release();
+  }
+
+  switch (outcome.state) {
+    case 'terminal':
+      printFinished(outcome.record, { json });
+      return exitCodeFor(outcome.record);
+
+    case 'dead': {
+      // Settle it from its logs, as `status` and `result` would.
+      const settled = reconcile(outcome.record);
+      if (isTerminal(settled.status)) {
+        if (!json) process.stdout.write(`The monitor for job \`${settled.id}\` exited without finalizing it; settled from its logs.\n\n`);
+        printFinished(settled, { json });
+        return exitCodeFor(settled);
+      }
+      process.stdout.write(
+        `Job \`${settled.id}\` never started: no monitor was launched for it, so there is nothing to wait for.\n` +
+          `Clear it with \`${selfCommand('cancel', settled.id)}\`, then run the request again.\n`,
+      );
+      return EXIT.FAILED;
+    }
+
+    case 'interrupted': {
+      // The caller may already be gone (a closed terminal): a failed write must
+      // not turn into a crash report.
+      process.stdout.on('error', () => {});
+      process.stdout.write(`${renderDetached(outcome.record, { signal: guard.signal.reason, commands: nextCommands(jobId) })}\n`);
+      return EXIT.DETACHED;
+    }
+
+    case 'missing':
+    default:
+      throw new UsageError(
+        `no job found with id ${jobId}`,
+        'ids are indexed globally, so this means the record was pruned or never created',
+      );
+  }
 }
 
 function status(flags) {

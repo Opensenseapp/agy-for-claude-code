@@ -87,3 +87,17 @@ describe('refusal fallback', () => {
     assert.equal(finished.fallbackNote, null);
   });
 });
+
+describe('the job monitor', () => {
+  test('a monitor that hits an error finalizes the job as failed instead of leaving it running', async () => {
+    const paths = await import('../plugins/agy/scripts/lib/paths.mjs');
+    const record = jobs.createJob({ repoRoot: `/fake/exec-${counter++}`, cwd: os.tmpdir(), kind: 'task', prompt: 'p', tools: false, stream: true });
+    // An unreadable prompt makes executeJob throw before agy starts.
+    fs.rmSync(paths.jobPaths(record.repoKey, record.id).prompt);
+    await jobs.runMonitor(record.repoKey, record.id);
+    const settled = jobs.loadJob(record.id);
+    assert.equal(settled.status, STATUS.FAILED);
+    assert.match(settled.reason, /monitor stopped with an error/);
+    assert.equal(settled.monitorPid, process.pid, 'the monitor records its own identity');
+  });
+});

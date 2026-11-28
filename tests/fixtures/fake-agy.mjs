@@ -6,6 +6,7 @@
 //   FAKE_AGY_RESPONSE      response text (default: "fake agy response")
 //   FAKE_AGY_STRUCTURED    JSON to return as structured_output
 //   FAKE_AGY_LOG           file that receives one JSON line of argv per call
+//   FAKE_AGY_DELAY_MS      wait this long before answering a run (not `models`/`--version`)
 import fs from 'node:fs';
 
 const argv = process.argv.slice(2);
@@ -23,6 +24,13 @@ if (argv[0] === 'models') {
 if (argv[0] === '--version') {
   process.stdout.write('1.5.9\n');
   process.exit(0);
+}
+
+const delayMs = Number(process.env.FAKE_AGY_DELAY_MS ?? 0);
+if (delayMs > 0) {
+  // Stream a line first, like a real run that is working.
+  process.stdout.write(`${JSON.stringify({ event: 'progress', message: 'thinking' })}\n`);
+  await new Promise((resolve) => setTimeout(resolve, delayMs));
 }
 
 const modelIndex = argv.indexOf('--model');

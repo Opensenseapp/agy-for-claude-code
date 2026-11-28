@@ -194,9 +194,15 @@ So `/agy:review` inlines the entire diff into the prompt and runs with **no tool
 
 ### Every job has a monitor
 
-Each background job gets its own short-lived monitor process — not a daemon. The monitor spawns agy, owns the timeout deadline, captures the exit code and terminating signal, classifies the outcome, and finalizes the record.
+Each job, foreground or background, gets its own short-lived monitor process — not a daemon. The monitor spawns agy, owns the timeout deadline, captures the exit code and terminating signal, classifies the outcome, and finalizes the record.
 
 Without one, nothing reaps the child: the exit code is lost the moment the launching process exits, and the runtime can only infer completion from an absent PID, which PID reuse makes unreliable. That is how jobs end up stuck at `running` forever. If a monitor dies anyway, the record reconciles from its logs the next time you list it.
+
+### Stopping the caller never stops the job
+
+A foreground run only waits on the job's record; the monitor is started through a launcher that exits at once, so it has its own session and process group and no parent but init. A caller whose command timeout sends SIGTERM, a Ctrl-C, or a closed terminal ends the wait, not the job: the waiting process prints the job id with the `wait`, `result` and `cancel` commands to pick it up again, and exits with code `4`. Even a SIGKILL of the caller, or of its whole process tree, leaves the job running and finalized by its monitor. Only `cancel` or the `--timeout` deadline stops a job.
+
+This exists because the foreground process used to be the monitor. Callers with a five-minute terminal limit sent it SIGTERM, which it treated as a cancel, and two long jobs ended `cancelled by request` at about 295 seconds despite a 30- and a 45-minute `--timeout`, after spending over 100K tokens each.
 
 ### Duplicate jobs are structurally impossible
 

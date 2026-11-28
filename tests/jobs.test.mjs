@@ -22,7 +22,7 @@ const { STATUS } = await import('../plugins/agy/scripts/lib/outcome.mjs');
 const { startTimeOf } = await import('../plugins/agy/scripts/lib/process.mjs');
 
 // This test process stands in for a live monitor. Its start time is recorded the
-// way spawnMonitor and the foreground path record the real monitor's.
+// way spawnMonitor and the monitor itself record the real monitor's.
 const liveMonitor = () => ({ monitorPid: process.pid, monitorStartedAt: startTimeOf(process.pid) });
 
 let counter = 0;

@@ -155,6 +155,24 @@ export function renderResult({ record, response, structured, stderr }) {
   return lines.join('\n');
 }
 
+/** The lines that tell a caller how to pick a still-running job up again. */
+function nextSteps(commands) {
+  return [
+    `- Wait for it: \`${commands.wait}\``,
+    `- Fetch its output once it finishes: \`${commands.result}\``,
+    `- Stop it: \`${commands.cancel}\``,
+  ];
+}
+
+/** Printed when the waiting process is told to stop: the job itself carries on. */
+export function renderDetached(record, { signal, commands }) {
+  const what = record ? `${record.kind} job \`${record.id}\`` : 'the job';
+  return [
+    `Stopped waiting for ${what}${signal ? ` (received ${signal})` : ''}. The job keeps running in the background; nothing was cancelled.`,
+    ...nextSteps(commands),
+  ].join('\n');
+}
+
 export function renderDoctor(report) {
   const mark = (ok) => (ok ? 'ok' : 'FAIL');
   const lines = ['# agy plugin health', ''];

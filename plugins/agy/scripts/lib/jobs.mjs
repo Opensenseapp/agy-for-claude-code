@@ -1,10 +1,14 @@
 /**
  * Job lifecycle.
  *
- * Every background job gets its own short-lived monitor process. The monitor —
- * not a daemon, not the Claude session — spawns agy, owns the timeout deadline,
- * captures the exit code and terminating signal, classifies the outcome, and
- * finalizes the record atomically.
+ * Every job, foreground or background, gets its own short-lived monitor
+ * process. The monitor — not a daemon, not the Claude session — spawns agy,
+ * owns the timeout deadline, captures the exit code and terminating signal,
+ * classifies the outcome, and finalizes the record atomically.
+ *
+ * A foreground run only waits on the record. It used to be the monitor itself,
+ * so a caller with a short command timeout that sent it SIGTERM cancelled the
+ * job, and a SIGKILL left agy running with nobody to finalize it.
  *
  * Without a monitor there is nobody to reap the child: once the launching
  * process exits, the exit code is lost forever and the runtime can only guess
@@ -175,27 +179,101 @@ export function claimJob(record) {
   });
 }
 
-/** Spawn the detached monitor that will own this job for its lifetime. */
-export function spawnMonitor(record) {
-  const child = spawn(process.execPath, [COMPANION, '__monitor', record.repoKey, record.id], {
-    detached: true,
-    stdio: 'ignore',
-    cwd: record.cwd,
-    env: process.env,
-  });
-  child.unref();
-  return patchJob(record.id, {
-    monitorPid: child.pid,
-    monitorStartedAt: startTimeOf(child.pid),
-    status: 'running',
-    startedAt: new Date().toISOString(),
-  });
+/**
+ * Start the monitor that will own this job for its lifetime, and record it.
+ *
+ * The monitor is started through a short-lived launcher process (`__launch`)
+ * that exits at once, so the monitor ends up in its own session and process
+ * group with no parent but init. Nothing the caller does to itself, its process
+ * group or its process tree (a terminal tool that times out, Ctrl-C, a closed
+ * terminal) reaches the monitor or agy. Cancelling is `cancel` or the deadline.
+ */
+export async function spawnMonitor(record) {
+  const launched = await runLauncher(record);
+  const pid = Number.parseInt(launched.stdout.trim(), 10);
+  if (!Number.isInteger(pid) || pid <= 1) {
+    const detail = launched.error?.message || launched.stderr.trim() || 'the launcher printed no pid';
+    const current = loadJob(record.id) ?? record;
+    if (!isTerminal(current.status)) {
+      finalize(current, { status: STATUS.FAILED, reason: `could not start the job monitor: ${detail}`, hint: null });
+    }
+    throw new Error(`could not start the job monitor: ${detail}`);
+  }
+
+  const monitorStartedAt = startTimeOf(pid);
+  // A very short job may already have been finalized by its monitor; never
+  // move it back to "running".
+  const current = loadJob(record.id) ?? record;
+  const started = current.status === 'starting' ? { status: 'running', startedAt: new Date().toISOString() } : {};
+  return saveJob({ ...current, monitorPid: pid, monitorStartedAt, ...started });
 }
 
 /**
- * Run agy to completion and finalize the record. Executed by the monitor
- * process (background) or inline (foreground).
+ * Run the `__launch` helper and collect what it prints. The helper is itself
+ * detached, so a signal sent to the caller's process group while it runs
+ * cannot stop it halfway.
  */
+function runLauncher(record) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [COMPANION, '__launch', record.repoKey, record.id], {
+      cwd: record.cwd,
+      env: process.env,
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => (stdout += chunk));
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+    let settled = false;
+    const finish = (error = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ stdout, stderr, error });
+    };
+    child.on('error', finish);
+    child.on('close', () => finish());
+  });
+}
+
+/** Run by the `__launch` helper: start the detached monitor and return its pid. */
+export function launchMonitor(repoKey, jobId) {
+  const child = spawn(process.execPath, [COMPANION, '__monitor', repoKey, jobId], {
+    // setsid: its own session and process group, away from the caller's.
+    detached: true,
+    stdio: 'ignore',
+    env: process.env,
+  });
+  child.unref();
+  return child.pid;
+}
+
+/**
+ * The monitor's entry point. It records its own identity before anything else
+ * (so a waiter never sees a running job without a monitor), and a failure of
+ * its own is finalized on the record rather than leaving the job "running".
+ */
+export async function runMonitor(repoKey, jobId) {
+  patchJob(jobId, { monitorPid: process.pid, monitorStartedAt: startTimeOf(process.pid) });
+  try {
+    return await executeJob(repoKey, jobId);
+  } catch (error) {
+    const record = readJson(jobPaths(repoKey, jobId).record);
+    if (!record || isTerminal(record.status)) return record;
+    if (record.agyPgid && record.agyStartedAt && startTimeOf(record.agyPgid) === record.agyStartedAt) {
+      signalGroup(record.agyPgid, 'SIGTERM');
+    }
+    return finalize(record, {
+      status: STATUS.FAILED,
+      reason: `the job monitor stopped with an error: ${error?.message ?? error}`,
+      hint: 'run the job again; if this keeps happening, report it with the job id',
+    });
+  }
+}
+
+/** Run agy to completion and finalize the record. Executed by the monitor process. */
 export async function executeJob(repoKey, jobId) {
   const paths = jobPaths(repoKey, jobId);
   let record = readJson(paths.record);
@@ -300,10 +378,13 @@ async function runAttempt(record, paths, binary, prompt, model, deadlineAt) {
     env: process.env,
   });
 
+  // Merge onto the record as it is now, not as the monitor first read it: the
+  // launching process may have recorded the monitor in between.
+  const current = readJson(paths.record) ?? record;
   record = saveJob({
-    ...record,
+    ...current,
     status: 'running',
-    startedAt: record.startedAt ?? new Date().toISOString(),
+    startedAt: current.startedAt ?? new Date().toISOString(),
     agyPid: child.pid,
     agyPgid: child.pid,
     agyStartedAt: startTimeOf(child.pid),
@@ -421,7 +502,7 @@ export function requestCancel(jobId) {
   const paths = jobPaths(record.repoKey, record.id);
   writeFileSecure(paths.cancel, `${new Date().toISOString()}\n`);
 
-  if (record.monitorPid && identityMatches(record.monitorPid, MONITOR_MARKER)) {
+  if (monitorAlive(record)) {
     signalPid(record.monitorPid, 'SIGTERM');
     return { ok: true, reason: 'cancellation signalled to the job monitor' };
   }
@@ -469,6 +550,10 @@ export function reconcile(record) {
   if (record.status === 'starting' && !record.monitorPid) return record;
 
   const paths = jobPaths(record.repoKey, record.id);
+  // The monitor may have finalized the job and exited after `record` was read.
+  // It writes the final record before it exits, so a fresh read sees it.
+  const fresh = readJson(paths.record);
+  if (fresh && isTerminal(fresh.status)) return fresh;
   const outcome = classifyOutcome({
     cancelled: fs.existsSync(paths.cancel),
     stdout: readFileSafe(paths.stdout),
@@ -493,6 +578,62 @@ export function reconcile(record) {
   saveJob(finalRecord);
   releaseFingerprint(finalRecord.repoKey, finalRecord.fingerprint);
   return finalRecord;
+}
+
+/** How long a record may sit in "starting" with no monitor before a waiter gives up on it. */
+const STARTING_GRACE_MS = 30_000;
+
+/** True when nothing is running this job: its monitor died, or was never started. */
+function monitorGone(record, now = Date.now()) {
+  if (record.status === 'starting' && !record.monitorPid) {
+    const age = now - Date.parse(record.createdAt);
+    return Number.isFinite(age) && age > STARTING_GRACE_MS;
+  }
+  return !monitorAlive(record);
+}
+
+/**
+ * Block until a job is terminal, its monitor is gone, `timeoutMs` passes, or
+ * `signal` aborts. Only reads the record: waiting never changes the job.
+ *
+ * @returns {Promise<{state: 'terminal'|'dead'|'timeout'|'interrupted'|'missing', record: object|null, waitedMs: number}>}
+ */
+export async function waitForJob(jobId, { timeoutMs = null, signal = null } = {}) {
+  const startedAt = Date.now();
+  let pollMs = 100;
+  let goneOnce = false;
+  for (;;) {
+    const record = loadJob(jobId);
+    const waitedMs = Date.now() - startedAt;
+    if (!record) return { state: 'missing', record: null, waitedMs };
+    // A job that finished as the signal arrived is reported, not "still running".
+    if (isTerminal(record.status)) return { state: 'terminal', record, waitedMs };
+    if (signal?.aborted) return { state: 'interrupted', record, waitedMs };
+    // Two observations in a row, so one failed `ps` cannot declare a live job dead.
+    if (monitorGone(record)) {
+      if (goneOnce) return { state: 'dead', record, waitedMs };
+      goneOnce = true;
+    } else {
+      goneOnce = false;
+    }
+    if (timeoutMs != null && waitedMs >= timeoutMs) return { state: 'timeout', record, waitedMs };
+    const remaining = timeoutMs == null ? pollMs : Math.max(0, Math.min(pollMs, timeoutMs - waitedMs));
+    await pause(goneOnce ? Math.min(remaining, 200) : remaining, signal);
+    pollMs = Math.min(1000, Math.round(pollMs * 1.5));
+  }
+}
+
+/** Sleep that keeps the process alive (unlike `delay`) and ends early on abort. */
+function pause(ms, signal) {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+  });
 }
 
 /** Milliseconds since the job last wrote output, or null if it never has. */
