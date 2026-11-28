@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 import { parseDuration, parseFlags, UsageError, validateFlags } from './lib/args.mjs';
 import { agyModels, agyVersion, assertPromptSize, resolveAgyBinary } from './lib/agy.mjs';
+import { checkpoint } from './lib/checkpoints.mjs';
 import { buildDiffPacket, resolveRepoRoot } from './lib/git.mjs';
 import {
   claimJob,
@@ -468,6 +469,7 @@ async function runKind(kind, flags, positionals) {
   if (request.packet) {
     writeFileSecure(jobPaths(record.repoKey, record.id).packet, request.packet.packet);
   }
+  checkpoint('launch');
 
   // Foreground and background start the job the same way: under its own
   // detached monitor. A foreground run then only waits on the record, so a

@@ -35,15 +35,20 @@ describe('every way of stopping a job takes down its whole process group', { con
   });
 
   test('a job that reaches its deadline is torn down the same way', async (t) => {
+    // The deadline leaves agy ten seconds to get under way: a wide margin, and if
+    // it is ever missed the test says so instead of waiting on a job that is gone.
     const ctx = setup({ hold: true, ...STUBBORN });
-    const { jobId } = startBackground(ctx, 'deadline work', ['--timeout', '2s']);
-    const { pid, childPid } = await ctx.ready();
+    const { jobId } = startBackground(ctx, 'deadline work', ['--timeout', '10s']);
+    const ready = await Promise.race([ctx.ready(), finalized(ctx, jobId).then(() => null)]);
+    assert.ok(ready, 'agy got under way before the deadline');
+    const { pid, childPid } = ready;
     t.after(() => [pid, childPid].forEach(killQuietly));
 
     const record = await finalized(ctx, jobId);
     assert.equal(record.status, 'timeout');
+    assert.equal(isRunning(childPid), false, "the stubborn child was already killed when the timeout was recorded");
+    assert.equal(groupExists(record.agyPgid), false, "nothing is left in agy's process group");
     await goneSoon(pid, 'agy');
-    await goneSoon(childPid, "agy's SIGTERM-ignoring child");
   });
 
   test('when agy itself ignores SIGTERM, the escalation to SIGKILL still happens', async (t) => {

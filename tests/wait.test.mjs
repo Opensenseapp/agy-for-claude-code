@@ -12,8 +12,10 @@ import path from 'node:path';
 import test, { describe } from 'node:test';
 
 import {
+  COMPANION,
   exitedProcess,
   finalized,
+  gated,
   goneSoon,
   jobIds,
   killQuietly,
@@ -111,26 +113,26 @@ describe('foreground runs survive their caller', { concurrency: true }, () => {
   });
 
   test('a signal that lands while the monitor is still being launched also only ends the wait', async (t) => {
-    // The launching process calls ps for the first time when it records the
-    // monitor it launched. A signal sent before that call landed mid-launch;
-    // attempts where it arrived later are retried.
-    let landedMidLaunch = false;
-    for (let attempt = 0; attempt < 5 && !landedMidLaunch; attempt += 1) {
-      const ctx = setup({ hold: true, FAKE_AGY_RESPONSE: 'survived an early SIGTERM' });
-      t.after(ctx.release);
-      const trace = tracingPs();
-      const { child, done } = ctx.start(['task', 'signal me early'], { env: trace.env });
-      const jobId = await waitFor(() => jobIds(ctx.stateDir)[0], { what: 'the job record' });
-      child.kill('SIGTERM');
-      landedMidLaunch = !trace.calledBy(child.pid);
-      const out = await done;
-      assert.equal(out.code, 4, `${out.signal ?? ''} ${out.stdout}${out.stderr}`);
-      ctx.release();
-      const record = await finalized(ctx, jobId);
-      assert.equal(record.status, 'succeeded');
-      assert.match(ctx.run(['result', jobId]).stdout, /survived an early SIGTERM/);
-    }
-    assert.ok(landedMidLaunch, 'no attempt managed to signal the caller before it had recorded the monitor');
+    // The caller is stopped at the `launch` checkpoint: its job exists and is
+    // claimed, and its monitor has not been started. The signal lands there.
+    const ctx = setup({ hold: true, FAKE_AGY_RESPONSE: 'survived an early SIGTERM' });
+    t.after(ctx.release);
+    const gates = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-gates-'));
+    const caller = gated({ name: 'caller', dir: gates, cwd: ctx.repo, env: ctx.env, args: [COMPANION, 'task', 'signal me early'], gates: ['launch'] });
+    t.after(() => killQuietly(caller.pid));
+    await caller.settle('to stop before starting its monitor');
+    assert.equal(caller.pausedAt(), 'launch');
+    const [jobId] = jobIds(ctx.stateDir);
+    assert.equal(rawRecord(ctx.stateDir, jobId).monitorPid ?? null, null, 'no monitor yet');
+    caller.child.kill('SIGTERM');
+    caller.go();
+    const out = await caller.done;
+    assert.equal(out.code, 4, out.stdout + out.stderr);
+    assert.match(out.stdout, /keeps running in the background/);
+    ctx.release();
+    const record = await finalized(ctx, jobId);
+    assert.equal(record.status, 'succeeded');
+    assert.match(ctx.run(['result', jobId]).stdout, /survived an early SIGTERM/);
   });
 
   test('SIGKILL of the waiting process leaves the job running under its own monitor', async (t) => {
@@ -240,9 +242,14 @@ describe('wait', { concurrency: true }, () => {
     t.after(ctx.release);
     const { jobId } = startBackground(ctx);
     await ctx.ready();
-    const waiting = ctx.runAsync(['wait', jobId], { cwd: elsewhere() });
+    // Released only once the waiter is polling the running job, so it has blocked.
+    const trace = tracingPs();
+    const waiter = ctx.start(['wait', jobId], { cwd: elsewhere(), env: trace.env });
+    await waitFor(() => trace.calledBy(waiter.child.pid), { what: 'the waiter to be polling the running job' });
+    assert.equal(rawRecord(ctx.stateDir, jobId).status, 'running', 'still running while the waiter blocks');
     ctx.release();
-    const waited = await waiting;
+    const { code, stdout, stderr } = await waiter.done;
+    const waited = { status: code, stdout, stderr };
     assert.equal(waited.status, 0, waited.stdout + waited.stderr);
     assert.match(waited.stdout, /waited for it/);
     assert.equal(waited.stdout, ctx.run(['result', jobId], { cwd: elsewhere() }).stdout);
