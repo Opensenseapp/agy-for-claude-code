@@ -100,4 +100,47 @@ describe('the job monitor', () => {
     assert.match(settled.reason, /monitor stopped with an error/);
     assert.equal(settled.monitorPid, process.pid, 'the monitor records its own identity');
   });
+
+  test('a failure while the monitor records itself still finalizes the job as failed', async () => {
+    const record = jobs.createJob({ repoRoot: `/fake/exec-${counter++}`, cwd: os.tmpdir(), kind: 'task', prompt: 'p', tools: false, stream: true });
+    let thrown = false;
+    jobs.testHooks.beforeWrite = () => {
+      if (thrown) return;
+      thrown = true;
+      throw new Error('disk full while recording the monitor');
+    };
+    try {
+      await jobs.runMonitor(record.repoKey, record.id);
+    } finally {
+      jobs.testHooks.beforeWrite = null;
+    }
+    const settled = jobs.loadJob(record.id);
+    assert.equal(settled.status, STATUS.FAILED);
+    assert.match(settled.reason, /disk full while recording the monitor/);
+  });
+
+  const runCalls = (log) =>
+    fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((argv) => argv.includes('-p')) : [];
+
+  test('a monitor that finds its job already settled leaves it alone and never runs agy', async () => {
+    const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-exec-')), 'calls.jsonl');
+    process.env.FAKE_AGY_LOG = log;
+    const record = jobs.createJob({ repoRoot: `/fake/exec-${counter++}`, cwd: os.tmpdir(), kind: 'task', prompt: 'p', tools: false, stream: true });
+    // Its launch was given up on before this monitor got to it.
+    const settled = jobs.saveJob({ ...record, status: STATUS.FAILED, reason: 'the job never started', finishedAt: new Date().toISOString() });
+    await jobs.runMonitor(record.repoKey, record.id);
+    assert.deepEqual(runCalls(log), []);
+    assert.deepEqual(jobs.loadJob(record.id), settled);
+  });
+
+  test('a cancel requested before agy starts is honored without running agy', async () => {
+    const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-exec-')), 'calls.jsonl');
+    process.env.FAKE_AGY_LOG = log;
+    const paths = await import('../plugins/agy/scripts/lib/paths.mjs');
+    const record = jobs.createJob({ repoRoot: `/fake/exec-${counter++}`, cwd: os.tmpdir(), kind: 'task', prompt: 'p', tools: false, stream: true });
+    paths.writeFileSecure(paths.jobPaths(record.repoKey, record.id).cancel, 'now\n');
+    await jobs.runMonitor(record.repoKey, record.id);
+    assert.deepEqual(runCalls(log), []);
+    assert.equal(jobs.loadJob(record.id).status, STATUS.CANCELLED);
+  });
 });

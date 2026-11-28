@@ -20,6 +20,7 @@ const jobs = await import('../plugins/agy/scripts/lib/jobs.mjs');
 const paths = await import('../plugins/agy/scripts/lib/paths.mjs');
 const { STATUS } = await import('../plugins/agy/scripts/lib/outcome.mjs');
 const { startTimeOf } = await import('../plugins/agy/scripts/lib/process.mjs');
+const { exitedProcess } = await import('./helpers.mjs');
 
 // This test process stands in for a live monitor. Its start time is recorded the
 // way spawnMonitor and the monitor itself record the real monitor's.
@@ -167,7 +168,16 @@ describe('quiet detection', () => {
 });
 
 describe('reconcile', () => {
-  test('finalizes a running job whose monitor died', () => {
+  test('finalizes a running job whose monitor process has exited', async () => {
+    const gone = await exitedProcess(startTimeOf);
+    const record = jobs.saveJob({ ...makeJob({ repoRoot: '/rec-exited' }), status: 'running', monitorPid: gone.pid, monitorStartedAt: gone.startedAt });
+    const settled = jobs.reconcile(record);
+    assert.ok(jobs.isTerminal(settled.status));
+    assert.match(settled.reason, /monitor exited without finalizing/);
+    assert.deepEqual(jobs.loadJob(record.id), settled);
+  });
+
+  test('finalizes a running job that records no usable monitor pid', () => {
     const record = jobs.saveJob({ ...makeJob({ repoRoot: '/rec-dead' }), status: 'running', monitorPid: 0 });
     const settled = jobs.reconcile(record);
 
@@ -218,22 +228,23 @@ describe('reconcile', () => {
 });
 
 describe('requestCancel', () => {
-  test('reports a missing job rather than throwing', () => {
-    const outcome = jobs.requestCancel('job_missing');
+  test('reports a missing job rather than throwing', async () => {
+    const outcome = await jobs.requestCancel('job_missing');
     assert.equal(outcome.ok, false);
     assert.match(outcome.reason, /no job found/);
   });
 
-  test('refuses to cancel a finished job', () => {
+  test('refuses to cancel a finished job', async () => {
     const record = jobs.saveJob({ ...makeJob({ repoRoot: '/cancel-done' }), status: STATUS.SUCCEEDED });
-    const outcome = jobs.requestCancel(record.id);
+    const outcome = await jobs.requestCancel(record.id);
     assert.equal(outcome.ok, false);
     assert.match(outcome.reason, /already succeeded/);
   });
 
-  test('finalizes a job whose monitor has vanished', () => {
-    const record = jobs.saveJob({ ...makeJob({ repoRoot: '/cancel-orphan' }), status: 'running', monitorPid: 0 });
-    const outcome = jobs.requestCancel(record.id);
+  test('finalizes a job whose monitor has vanished', async () => {
+    const gone = await exitedProcess(startTimeOf);
+    const record = jobs.saveJob({ ...makeJob({ repoRoot: '/cancel-orphan' }), status: 'running', monitorPid: gone.pid, monitorStartedAt: gone.startedAt });
+    const outcome = await jobs.requestCancel(record.id);
 
     assert.equal(outcome.ok, true);
     assert.equal(jobs.loadJob(record.id).status, STATUS.CANCELLED);

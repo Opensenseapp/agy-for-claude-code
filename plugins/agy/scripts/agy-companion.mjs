@@ -18,6 +18,7 @@ import {
   createJob,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_WAIT_MS,
+  discardJob,
   findDuplicate,
   isTerminal,
   jobResult,
@@ -438,11 +439,12 @@ async function runKind(kind, flags, positionals) {
   let record = createJob(spec);
 
   if (!flags['force-new']) {
-    const duplicate = findDuplicate(record.repoKey, record.fingerprint);
+    const duplicate = findDuplicate(record.repoKey, record.fingerprint, { exclude: record.id });
     if (duplicate) {
       guard?.release();
-      // Drop the record we just created so it cannot masquerade as a real job.
-      fs.rmSync(jobPaths(record.repoKey, record.id).dir, { recursive: true, force: true });
+      // Drop the job we just created, index entry included, so it cannot
+      // masquerade as a real job.
+      discardJob(record);
       process.stdout.write(
         `An identical ${kind} job is already running: ${duplicate.id}\n` +
           `Wait for it with \`wait ${duplicate.id}\`, check it with \`result ${duplicate.id}\`, or pass --force-new to run another.\n`,
@@ -452,7 +454,7 @@ async function runKind(kind, flags, positionals) {
     const claim = claimJob(record);
     if (!claim.claimed) {
       guard?.release();
-      fs.rmSync(jobPaths(record.repoKey, record.id).dir, { recursive: true, force: true });
+      discardJob(record);
       process.stdout.write(
         `An identical ${kind} job was claimed moments ago${claim.owner?.jobId ? `: ${claim.owner.jobId}` : ''}.\n` +
           `${claim.owner?.jobId ? `Wait for it with \`wait ${claim.owner.jobId}\`, or pass` : 'Pass'} --force-new to run another anyway.\n`,
@@ -547,19 +549,19 @@ async function waitAndReport(jobId, { timeoutMs, json, guard = detachGuard() }) 
       printFinished(outcome.record, { json });
       return exitCodeFor(outcome.record);
 
-    case 'dead': {
-      // Settle it from its logs, as `status` and `result` would.
-      const settled = reconcile(outcome.record);
-      if (isTerminal(settled.status)) {
-        if (!json) process.stdout.write(`The monitor for job \`${settled.id}\` exited without finalizing it; settled from its logs.\n\n`);
-        printFinished(settled, { json });
-        return exitCodeFor(settled);
+    case 'settled': {
+      // Nobody was running it any more, so it was settled the way `status` and
+      // `result` would settle it. The JSON form is exactly what `result --json` prints.
+      const { record } = outcome;
+      if (!json) {
+        process.stdout.write(
+          record.settledBy === 'abandoned'
+            ? `Job \`${record.id}\` never started: its launch was interrupted before a monitor took it over. Run the request again.\n\n`
+            : `The monitor for job \`${record.id}\` exited without finalizing it; settled from its logs.\n\n`,
+        );
       }
-      process.stdout.write(
-        `Job \`${settled.id}\` never started: no monitor was launched for it, so there is nothing to wait for.\n` +
-          `Clear it with \`${selfCommand('cancel', settled.id)}\`, then run the request again.\n`,
-      );
-      return EXIT.FAILED;
+      printFinished(record, { json });
+      return exitCodeFor(record);
     }
 
     case 'timeout':
@@ -672,7 +674,7 @@ function showResult(flags, positionals) {
   return 0;
 }
 
-function cancel(flags, positionals) {
+async function cancel(flags, positionals) {
   const ctx = context();
 
   if (flags.all) {
@@ -682,7 +684,7 @@ function cancel(flags, positionals) {
       return 0;
     }
     for (const record of running) {
-      const outcome = requestCancel(record.id);
+      const outcome = await requestCancel(record.id);
       process.stdout.write(`${record.id}: ${outcome.reason}\n`);
     }
     return 0;
@@ -690,7 +692,7 @@ function cancel(flags, positionals) {
 
   const jobId = positionals[0];
   if (!jobId) throw new UsageError('a job id is required', 'or pass --all to cancel every running job');
-  const outcome = requestCancel(jobId);
+  const outcome = await requestCancel(jobId);
   process.stdout.write(`${outcome.reason}\n`);
   return outcome.ok ? 0 : 1;
 }

@@ -16,6 +16,7 @@ import {
   finalized,
   goneSoon,
   jobIds,
+  killQuietly,
   rawRecord,
   setup,
   startBackground,
@@ -189,11 +190,11 @@ describe('foreground runs survive their caller', { concurrency: true }, () => {
     assert.equal((await finalized(ctx, jobId)).status, 'succeeded');
   });
 
-  test('cancel still stops a foreground run, kills agy, and the waiting process reports it', async (t) => {
-    const ctx = setup({ hold: true });
-    t.after(ctx.release);
+  test('cancel still stops a foreground run, kills agy and its children, and the waiting process reports it', async (t) => {
+    const ctx = setup({ hold: true, FAKE_AGY_CHILD: 'ignore-term', AGY_KILL_GRACE_MS: '1000' });
     const { done, jobId } = await startForeground(ctx, 'cancel me');
-    const { pid } = await ctx.ready();
+    const { pid, childPid } = await ctx.ready();
+    t.after(() => [pid, childPid].forEach(killQuietly));
     const cancel = await ctx.runAsync(['cancel', jobId]);
     assert.equal(cancel.status, 0, cancel.stdout + cancel.stderr);
     const out = await done;
@@ -201,6 +202,7 @@ describe('foreground runs survive their caller', { concurrency: true }, () => {
     assert.match(out.stdout, /— cancelled/);
     assert.equal(rawRecord(ctx.stateDir, jobId).status, 'cancelled');
     await goneSoon(pid, 'agy');
+    await goneSoon(childPid, "agy's SIGTERM-ignoring child");
   });
 
   test('an oversized prompt is still a usage error, before any job starts', () => {
@@ -345,5 +347,75 @@ describe('wait', { concurrency: true }, () => {
     const jobs = await import('../plugins/agy/scripts/lib/jobs.mjs');
     assert.ok(jobs.DEFAULT_WAIT_MS < 180_000);
     await ctx.runAsync(['wait', jobId]);
+  });
+
+  test('a suppressed duplicate leaves no job behind, not even an index entry', async (t) => {
+    const ctx = setup({ hold: true });
+    t.after(ctx.release);
+    const { jobId } = startBackground(ctx, 'the same work');
+    await ctx.ready();
+    const again = ctx.run(['task', '--background', 'the same work']);
+    assert.equal(again.status, 0, again.stderr);
+    assert.match(again.stdout, new RegExp(`already running: ${jobId}`));
+    assert.deepEqual(jobIds(ctx.stateDir), [jobId], 'the discarded job keeps no index entry');
+    ctx.release();
+    await finalized(ctx, jobId);
+  });
+});
+
+describe('a launch that never got a monitor', { concurrency: true }, () => {
+  // Its caller and launcher died before either recorded a monitor: nobody will
+  // ever run it. Two minutes is well past the startup grace period.
+  const abandoned = (ctx, spec) =>
+    forgeJob(ctx, { createdAt: new Date(Date.now() - 120_000).toISOString() }, { prompt: 'abandoned work', claim: true, ...spec });
+
+  test('status settles it as failed and says why', async () => {
+    const ctx = setup();
+    const record = await abandoned(ctx);
+    const status = ctx.run(['status', '--json']);
+    assert.equal(status.status, 0, status.stderr);
+    const listed = JSON.parse(status.stdout).find((entry) => entry.id === record.id);
+    assert.equal(listed.status, 'failed');
+    assert.match(listed.reason, /never started/);
+    assert.equal(rawRecord(ctx.stateDir, record.id).status, 'failed');
+  });
+
+  test('result settles it and prints the failure', async () => {
+    const ctx = setup();
+    const record = await abandoned(ctx);
+    const result = ctx.run(['result', record.id]);
+    assert.match(result.stdout, /— failed/);
+    assert.match(result.stdout, /never started/);
+  });
+
+  test('wait --json settles it and still prints JSON', async () => {
+    const ctx = setup();
+    const record = await abandoned(ctx);
+    const waited = await ctx.runAsync(['wait', record.id, '--json']);
+    assert.equal(waited.status, 1, waited.stdout + waited.stderr);
+    const payload = JSON.parse(waited.stdout);
+    assert.equal(payload.record.id, record.id);
+    assert.equal(payload.record.status, 'failed');
+    assert.match(payload.record.reason, /never started/);
+  });
+
+  test('its dedup claim does not block the same request from running again', async () => {
+    const ctx = setup({ FAKE_AGY_RESPONSE: 'ran after the abandoned launch' });
+    const record = await abandoned(ctx);
+    const launched = ctx.run(['task', '--background', 'abandoned work']);
+    assert.equal(launched.status, 0, launched.stderr);
+    const jobId = /Started task job `(job_[^`]+)`/.exec(launched.stdout)?.[1];
+    assert.ok(jobId, `a new job was started: ${launched.stdout}`);
+    assert.notEqual(jobId, record.id);
+    assert.equal((await finalized(ctx, jobId)).status, 'succeeded');
+  });
+
+  test('a launch still within the grace period is left alone', async () => {
+    const ctx = setup();
+    const record = forgeJob(ctx, {}, { prompt: 'launching right now' });
+    assert.equal(JSON.parse(ctx.run(['status', '--json']).stdout).find((entry) => entry.id === record.id).status, 'starting');
+    const waited = await ctx.runAsync(['wait', record.id, '--timeout', '500ms']);
+    assert.equal(waited.status, 3, waited.stdout + waited.stderr);
+    assert.equal(rawRecord(ctx.stateDir, record.id).status, 'starting');
   });
 });

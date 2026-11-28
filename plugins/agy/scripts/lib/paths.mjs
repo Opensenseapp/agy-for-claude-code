@@ -132,6 +132,8 @@ export function jobPaths(repoKey, jobId) {
     prompt: path.join(dir, 'prompt.txt'),
     packet: path.join(dir, 'packet.md'),
     cancel: path.join(dir, 'cancel.request'),
+    // Held for the few milliseconds of each record update (see updateJob).
+    lock: path.join(dir, 'record.lock'),
   };
 }
 
@@ -227,9 +229,14 @@ export function claimFingerprint(repoKey, fingerprint, ownerMeta) {
   return { claimed: true, owner: ownerMeta, dir };
 }
 
-export function releaseFingerprint(repoKey, fingerprint) {
+/**
+ * Release a dedup claim. With `jobId`, only while that job still owns it: a
+ * claim another job has taken over since is not this job's to release.
+ */
+export function releaseFingerprint(repoKey, fingerprint, jobId = null) {
   if (typeof fingerprint !== 'string' || !FINGERPRINT.test(fingerprint)) return;
   const dir = path.join(claimsDir(repoKey), fingerprint);
+  if (jobId !== null && readJson(path.join(dir, 'owner.json'))?.jobId !== jobId) return;
   try {
     fs.rmSync(dir, { recursive: true, force: true });
   } catch {
