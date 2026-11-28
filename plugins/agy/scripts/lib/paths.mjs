@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { UsageError } from './args.mjs';
+import { checkpoint } from './checkpoints.mjs';
 
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
@@ -211,36 +212,92 @@ export function listJobIds(repoKey) {
 }
 
 /**
- * Claim a dedup slot atomically. mkdir is atomic on POSIX filesystems, so the
- * winner of a race is unambiguous and no lockfile protocol is needed.
+ * Dedup claims. A claim is the directory `claims/<fingerprint>/` holding one
+ * file named after the job that owns it, `<job-id>.json`. That naming is what
+ * makes claims safe to take over and release from any number of processes,
+ * each of which may be paused at any point:
+ *
+ * - Claiming moves a complete directory into place with rename(2), which
+ *   succeeds only while the name is free (absent, or an empty directory) and
+ *   fails on a directory that has an owner in it. Two claimers cannot both win.
+ * - Releasing a claim removes one named owner's file, and then the directory if
+ *   that left it empty. It can never remove a claim another job holds, however
+ *   late it runs: that claim's file has another name, and a directory with a
+ *   file in it cannot be removed.
+ *
+ * There is no "check the owner, then delete" step anywhere, so there is no
+ * moment at which a stale decision can delete a fresh claim. Claims written by
+ * 0.2.1 hold a single `owner.json` instead; they are read and released the same way.
+ */
+const LEGACY_OWNER = 'owner.json';
+
+function claimDir(repoKey, fingerprint) {
+  return path.join(claimsDir(repoKey), assertFingerprint(fingerprint));
+}
+
+/** The job that holds a claim, or null when the claim is free. */
+export function claimOwner(repoKey, fingerprint) {
+  const dir = claimDir(repoKey, fingerprint);
+  let entries;
+  try {
+    entries = fs.readdirSync(dir).filter((name) => name.endsWith('.json')).sort();
+  } catch {
+    return null;
+  }
+  for (const name of entries) {
+    const meta = readJson(path.join(dir, name)) ?? {};
+    const jobId = name === LEGACY_OWNER ? meta.jobId ?? null : name.slice(0, -'.json'.length);
+    return { ...meta, jobId, file: name };
+  }
+  return null;
+}
+
+/**
+ * Claim a dedup slot for `ownerMeta.jobId`.
  *
  * @returns {{claimed: boolean, owner: object|null, dir: string}}
  */
 export function claimFingerprint(repoKey, fingerprint, ownerMeta) {
-  const dir = path.join(claimsDir(repoKey), assertFingerprint(fingerprint));
+  const dir = claimDir(repoKey, fingerprint);
+  const jobId = assertJobId(ownerMeta.jobId);
   ensureDir(claimsDir(repoKey));
+  // Put together beside the claims, under a name no fingerprint can have.
+  const tmp = path.join(claimsDir(repoKey), `.${jobId}.${randomBytes(4).toString('hex')}.tmp`);
+  fs.mkdirSync(tmp, { mode: DIR_MODE });
   try {
-    fs.mkdirSync(dir, { mode: DIR_MODE });
+    fs.writeFileSync(path.join(tmp, `${jobId}.json`), JSON.stringify(ownerMeta), { mode: FILE_MODE });
+    fs.renameSync(tmp, dir);
+    return { claimed: true, owner: { ...ownerMeta, file: `${jobId}.json` }, dir };
   } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    return { claimed: false, owner: readJson(path.join(dir, 'owner.json')), dir };
+    if (error.code !== 'ENOTEMPTY' && error.code !== 'EEXIST') throw error;
+    return { claimed: false, owner: claimOwner(repoKey, fingerprint), dir };
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
-  writeJsonAtomic(path.join(dir, 'owner.json'), ownerMeta);
-  return { claimed: true, owner: ownerMeta, dir };
 }
 
-/**
- * Release a dedup claim. With `jobId`, only while that job still owns it: a
- * claim another job has taken over since is not this job's to release.
- */
-export function releaseFingerprint(repoKey, fingerprint, jobId = null) {
+/** Release `jobId`'s claim on a fingerprint, if it still holds it. Nobody else's claim is touched. */
+export function releaseFingerprint(repoKey, fingerprint, jobId) {
   if (typeof fingerprint !== 'string' || !FINGERPRINT.test(fingerprint)) return;
-  const dir = path.join(claimsDir(repoKey), fingerprint);
-  if (jobId !== null && readJson(path.join(dir, 'owner.json'))?.jobId !== jobId) return;
+  if (typeof jobId !== 'string' || !JOB_ID.test(jobId)) return;
+  const dir = claimDir(repoKey, fingerprint);
+  checkpoint('claim-release');
+  removeQuietly(path.join(dir, `${jobId}.json`));
+  // A 0.2.1 claim names its owner inside one shared file name. Only 0.2.1 ever
+  // writes that name, so once removed it does not come back for another job.
+  if (readJson(path.join(dir, LEGACY_OWNER))?.jobId === jobId) removeQuietly(path.join(dir, LEGACY_OWNER));
   try {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmdirSync(dir); // only if that left it empty
   } catch {
-    /* best effort */
+    /* another job holds it now, or it is already gone */
+  }
+}
+
+function removeQuietly(file) {
+  try {
+    fs.unlinkSync(file);
+  } catch {
+    /* already gone */
   }
 }
 

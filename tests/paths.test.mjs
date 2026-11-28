@@ -69,23 +69,48 @@ describe('index entries', () => {
 
 describe('claimFingerprint', () => {
   test('first caller wins and the second is told who owns it', () => {
-    const first = paths.claimFingerprint('repo-a-000000000000000a', paths.fingerprintOf(['fp1']), { jobId: 'job_1' });
-    const second = paths.claimFingerprint('repo-a-000000000000000a', paths.fingerprintOf(['fp1']), { jobId: 'job_2' });
+    const [one, two] = [paths.newJobId(), paths.newJobId()];
+    const first = paths.claimFingerprint('repo-a-000000000000000a', paths.fingerprintOf(['fp1']), { jobId: one });
+    const second = paths.claimFingerprint('repo-a-000000000000000a', paths.fingerprintOf(['fp1']), { jobId: two });
 
     assert.equal(first.claimed, true);
     assert.equal(second.claimed, false);
-    assert.equal(second.owner.jobId, 'job_1');
+    assert.equal(second.owner.jobId, one);
   });
 
   test('releasing lets a later job claim the same fingerprint', () => {
-    paths.claimFingerprint('repo-b-000000000000000b', paths.fingerprintOf(['fp2']), { jobId: 'job_1' });
-    paths.releaseFingerprint('repo-b-000000000000000b', paths.fingerprintOf(['fp2']));
-    assert.equal(paths.claimFingerprint('repo-b-000000000000000b', paths.fingerprintOf(['fp2']), { jobId: 'job_3' }).claimed, true);
+    const one = paths.newJobId();
+    paths.claimFingerprint('repo-b-000000000000000b', paths.fingerprintOf(['fp2']), { jobId: one });
+    paths.releaseFingerprint('repo-b-000000000000000b', paths.fingerprintOf(['fp2']), one);
+    assert.equal(paths.claimFingerprint('repo-b-000000000000000b', paths.fingerprintOf(['fp2']), { jobId: paths.newJobId() }).claimed, true);
+  });
+
+  test("releasing one job's claim never releases another job's", () => {
+    const [one, two] = [paths.newJobId(), paths.newJobId()];
+    const fingerprint = paths.fingerprintOf(['fp3']);
+    paths.claimFingerprint('repo-d-000000000000000d', fingerprint, { jobId: one });
+    paths.releaseFingerprint('repo-d-000000000000000d', fingerprint, one);
+    assert.equal(paths.claimFingerprint('repo-d-000000000000000d', fingerprint, { jobId: two }).claimed, true);
+    // A release of the first job's claim that arrives late finds nothing of its own to remove.
+    paths.releaseFingerprint('repo-d-000000000000000d', fingerprint, one);
+    assert.equal(paths.claimOwner('repo-d-000000000000000d', fingerprint).jobId, two);
+    assert.equal(paths.claimFingerprint('repo-d-000000000000000d', fingerprint, { jobId: paths.newJobId() }).claimed, false);
+  });
+
+  test('a claim written by 0.2.1 is read and released the same way', () => {
+    const old = paths.newJobId();
+    const fingerprint = paths.fingerprintOf(['fp4']);
+    const dir = path.join(paths.claimsDir('repo-e-000000000000000e'), fingerprint);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'owner.json'), JSON.stringify({ jobId: old }));
+    assert.equal(paths.claimFingerprint('repo-e-000000000000000e', fingerprint, { jobId: paths.newJobId() }).owner.jobId, old);
+    paths.releaseFingerprint('repo-e-000000000000000e', fingerprint, old);
+    assert.equal(paths.claimFingerprint('repo-e-000000000000000e', fingerprint, { jobId: paths.newJobId() }).claimed, true);
   });
 
   test('different fingerprints do not block each other', () => {
-    assert.equal(paths.claimFingerprint('repo-c-000000000000000c', paths.fingerprintOf(['fpA']), {}).claimed, true);
-    assert.equal(paths.claimFingerprint('repo-c-000000000000000c', paths.fingerprintOf(['fpB']), {}).claimed, true);
+    assert.equal(paths.claimFingerprint('repo-c-000000000000000c', paths.fingerprintOf(['fpA']), { jobId: paths.newJobId() }).claimed, true);
+    assert.equal(paths.claimFingerprint('repo-c-000000000000000c', paths.fingerprintOf(['fpB']), { jobId: paths.newJobId() }).claimed, true);
   });
 });
 

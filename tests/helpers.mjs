@@ -172,3 +172,54 @@ export function deniedPsDir() {
   fs.writeFileSync(path.join(dir, 'ps'), '#!/bin/sh\necho "ps: Operation not permitted" >&2\nexit 1\n', { mode: 0o755 });
   return dir;
 }
+
+/**
+ * A process the test stops at named checkpoints (plugins/agy/scripts/lib/checkpoints.mjs).
+ * It stops once at each point in `gates` it reaches, until `go()`; a point in
+ * `marks` only leaves a mark. `settle()` resolves once it is stopped at a
+ * checkpoint or has exited, so a test can drive an exact interleaving and also
+ * run unchanged against code that has no such point (the process then just
+ * runs on).
+ */
+export function gated({ name, args, env = process.env, cwd, gates = [], marks = [], dir }) {
+  const child = spawn(process.execPath, args, {
+    cwd,
+    env: { ...env, AGY_TEST_GATE_DIR: dir, AGY_TEST_GATE_NAME: name, AGY_TEST_GATES: gates.join(','), AGY_TEST_MARKS: marks.join(',') },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  let exited = false;
+  child.stdout.on('data', (chunk) => (stdout += chunk));
+  child.stderr.on('data', (chunk) => (stderr += chunk));
+  const done = new Promise((resolve) =>
+    child.on('close', (code) => {
+      exited = true;
+      let output = null;
+      try {
+        output = JSON.parse(stdout);
+      } catch {
+        /* not JSON output */
+      }
+      resolve({ code, stdout, stderr, output });
+    }),
+  );
+  const file = (point, suffix) => path.join(dir, `${name}.${point}.${suffix}`);
+  const pausedAt = () => gates.find((point) => fs.existsSync(file(point, 'paused')) && !fs.existsSync(file(point, 'go'))) ?? null;
+  return {
+    child,
+    done,
+    pid: child.pid,
+    exited: () => exited,
+    pausedAt,
+    marked: (point) => fs.existsSync(file(point, 'mark')),
+    settle: (what = 'to stop at a checkpoint or exit') => waitFor(() => exited || pausedAt(), { what: `${name} ${what}` }),
+    go() {
+      const point = pausedAt();
+      if (point) fs.writeFileSync(file(point, 'go'), '');
+      return point;
+    },
+  };
+}
+
+export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

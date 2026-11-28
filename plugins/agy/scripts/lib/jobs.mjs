@@ -33,6 +33,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { buildAgyArgs, resolveAgyBinary } from './agy.mjs';
+import { testHooks } from './checkpoints.mjs';
 import { STATUS, TERMINAL_STATUSES, classifyOutcome, detectModelRefusal } from './outcome.mjs';
 import {
   claimFingerprint,
@@ -79,11 +80,11 @@ function positive(value, fallback) {
 }
 
 /**
- * Test seams, unset in normal use. `beforeWrite` runs inside a record update,
- * after the read and before the write; `lockBusy` runs when a record update
- * finds the record locked by another process.
+ * Test seams (see checkpoints.mjs), unset in normal use. `beforeWrite` runs
+ * inside a record update, after the read and before the write; `lockBusy` runs
+ * when a record update finds the record locked by another process.
  */
-export const testHooks = { beforeWrite: null, lockBusy: null };
+export { testHooks };
 
 export function isTerminal(status) {
   return TERMINAL_STATUSES.has(status);
@@ -449,31 +450,28 @@ export function findDuplicate(repoKey, fingerprint, { windowMs = DEFAULT_DEDUP_W
 }
 
 /**
- * Claim this job's fingerprint. A claim left by a job that can no longer be
- * doing the work (its record is gone, or it is finished once settled) is taken
- * over, so a crashed launch cannot block the same request for good.
+ * Claim this job's fingerprint. A claim held by a job that can no longer be
+ * doing the work (its record is gone, or it is finished once settled) is
+ * released and claimed again, so a crashed launch cannot block the same
+ * request for good. Releasing removes only that job's claim (see paths.mjs), so
+ * however this process is paused, two jobs can never both hold the claim.
  */
 export function claimJob(record) {
-  const owner = { jobId: record.id, createdAt: record.createdAt, monitorPid: record.monitorPid };
-  const claim = claimFingerprint(record.repoKey, record.fingerprint, owner);
-  if (claim.claimed || !claimIsStale(claim)) return claim;
-  releaseFingerprint(record.repoKey, record.fingerprint, claim.owner?.jobId ?? null);
-  return claimFingerprint(record.repoKey, record.fingerprint, owner);
+  const owner = { jobId: record.id, createdAt: record.createdAt };
+  let claim;
+  for (let tries = 0; tries < 3; tries += 1) {
+    claim = claimFingerprint(record.repoKey, record.fingerprint, owner);
+    if (claim.claimed) return claim;
+    const holder = claim.owner?.jobId ?? null;
+    if (holder !== null && !claimHolderIsDone(holder)) return claim;
+    if (holder !== null) releaseFingerprint(record.repoKey, record.fingerprint, holder);
+  }
+  return claim;
 }
 
-function claimIsStale(claim) {
-  const ownerId = claim.owner?.jobId;
-  if (!ownerId) {
-    // The owner file is written right after the claim directory; a claim still
-    // without one after a few seconds belongs to a claimer that died.
-    try {
-      return Date.now() - fs.statSync(claim.dir).mtimeMs > 10_000;
-    } catch {
-      return true;
-    }
-  }
-  const owner = loadJob(ownerId);
-  return !owner || isTerminal(reconcile(owner).status);
+function claimHolderIsDone(jobId) {
+  const holder = loadJob(jobId);
+  return !holder || isTerminal(reconcile(holder).status);
 }
 
 // ---------------------------------------------------------------------------
