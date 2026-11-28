@@ -88,7 +88,7 @@ Examples:
 
 ## Long-running jobs
 
-Commands wait for their result by default. Every job runs under its own monitor process, so if the waiting command is stopped (a terminal tool's time limit, Ctrl-C, a closed terminal), the job keeps running: the command prints the job id with the commands to pick it up again and exits with code `4`. Only `/agy:cancel` or the job's `--timeout` (default 30 minutes) stops a job.
+Commands wait for their result by default. Every job runs under its own monitor process, so if the waiting command is stopped (a terminal tool's time limit, Ctrl-C, a closed terminal), the job keeps running: the command prints the job id with the commands to pick it up again and exits with code `4`. Only `/agy:cancel` or the job's `--timeout` (default 30 minutes) stops a job, and either one stops agy's whole process group: SIGTERM, then SIGKILL after 5 seconds to anything still in it.
 
 To wait in short steps instead, start with `--background` and then wait for the id it prints. Inside Claude Code that is the call below; from a terminal, use the full command that the still-running and stopped-waiting messages print.
 
@@ -96,7 +96,9 @@ To wait in short steps instead, start with `--background` and then wait for the 
 node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" wait <job-id> [--timeout 150s] [--json]
 ```
 
-`wait` returns as soon as the job finishes, printing exactly what `result` prints, with the same exit code a foreground run would give. Otherwise it gives up after `--timeout`, by default 150 seconds, which keeps one call under the roughly 180 seconds after which Claude Code moves a Bash call to the background. Then it says the job is still running, how long it has run and where its log is, and exits with code `3`; run it again. It never changes the job. A job whose monitor has died is reported as such and settled from its logs instead of being waited on.
+`wait` returns as soon as the job finishes, printing exactly what `result` prints, with the same exit code a foreground run would give. Otherwise it gives up after `--timeout`, by default 150 seconds, which keeps one call under the roughly 180 seconds after which Claude Code moves a Bash call to the background. Then it says the job is still running, how long it has run and where its log is, and exits with code `3`; run it again. A `wait` that gives up or is stopped never stops or cancels the job.
+
+`wait`, like `status` and `result`, does write one thing: the outcome of a job that nobody is running any more. A job whose monitor exited without finalizing it is settled from its logs, and a job whose launch was interrupted before a monitor took it over is recorded as failed once it is 30 seconds old. A monitor counts as gone only on proof: its process no longer exists, or its pid now belongs to a process with a different start time. Where processes cannot be inspected (a sandbox that forbids `ps`), the job is treated as running, and `wait` times out with exit code `3` as usual.
 
 | Exit code | Meaning |
 |---|---|
@@ -241,6 +243,8 @@ Each job, foreground or background, gets its own short-lived monitor process —
 
 Without one, nothing reaps the child: the exit code is lost the moment the launching process exits, and the runtime can only infer completion from an absent PID, which PID reuse makes unreliable. That is how jobs end up stuck at `running` forever. If a monitor dies anyway, the record reconciles from its logs the next time you list it.
 
+The launching process, the monitor and the commands that settle a dead job all write the same record, so every write holds a per-job lock across its read and its write, and a finished record is never changed again. A lock left by a process that died is taken over once that process is positively gone.
+
 ### Stopping the caller never stops the job
 
 A foreground run only waits on the job's record; the monitor is started through a launcher that exits at once, so it has its own session and process group and no parent but init. A caller whose command timeout sends SIGTERM, a Ctrl-C, or a closed terminal ends the wait, not the job: the waiting process prints the job id with the `wait`, `result` and `cancel` commands to pick it up again, and exits with code `4`. Even a SIGKILL of the caller, or of its whole process tree, leaves the job running and finalized by its monitor. Only `cancel` or the `--timeout` deadline stops a job.
@@ -249,7 +253,7 @@ This exists because the foreground process used to be the monitor. Callers with 
 
 ### Duplicate jobs are structurally impossible
 
-Jobs are fingerprinted over kind, repo, prompt, model, effort, and resume target, and claimed with an atomic `mkdir`. An identical job already in flight returns the existing job id instead of starting a second one. `--force-new` overrides.
+Jobs are fingerprinted over kind, repo, prompt, model, effort, and resume target, and claimed with an atomic `mkdir`. An identical job already in flight returns the existing job id instead of starting a second one. `--force-new` overrides. A claim left by a job that has finished, or that nobody is running any more, is taken over by the next identical request.
 
 ### Resume is never implicit
 
