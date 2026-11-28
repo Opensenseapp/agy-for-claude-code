@@ -116,6 +116,10 @@ describe('forwarders launch in the background and wait in short calls', () => {
       assert.match(text, /agy-companion\.mjs" wait <job-id>/);
       assert.match(text, /180 seconds/);
       assert.match(text, /exit code `3`/);
+      // A `wait` that was itself stopped (exit code 4) is not the job's result.
+      assert.match(text, /exit code `4`[^\n]*`wait <job-id>` again/);
+      assert.match(text, /`0` or `1`/);
+      assert.doesNotMatch(text, /[Aa]ny other exit code means/);
       assert.match(text, /[Nn]ever launch twice/);
       assert.doesNotMatch(text, /exactly \*\*one\*\* Bash call|One `task` invocation, return stdout/);
     });

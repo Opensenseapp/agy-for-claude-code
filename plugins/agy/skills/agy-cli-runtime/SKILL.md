@@ -29,10 +29,13 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" wait <job-id>
 | `wait` result | What to do |
 |---|---|
 | exit code `0` or `1` | The job finished. The output is its result, exactly as `result` prints it. Return it unchanged. |
-| exit code `3`, "is still running" | Call `wait <job-id>` again. |
+| exit code `3`, "is still running" | `wait` reached its own timeout; the job is still running. Call `wait <job-id>` again. |
+| exit code `4`, "Stopped waiting" | The `wait` process itself was stopped by a signal; the job is still running. Call `wait <job-id>` again. |
 | exit code `2` | A usage error, such as a mistyped id. Return the output and stop. |
 
-Each `wait` call returns within 150 seconds. That matters: Claude Code moves a Bash call to the background after about 180 seconds, even with a longer timeout, and a forwarder built as one long foreground call then hands back an interim "still running" message instead of the result. Leave `wait` at its default timeout, and do not run it in the background. A `wait` that gives up or is stopped never touches the job; only `cancel` or the job's `--timeout` stops it.
+Only exit code `0` or `1` is the job's result. Never return the output of a `wait` that exited with `3` or `4` as the deliverable.
+
+Each `wait` call returns within 150 seconds. That matters: Claude Code moves a Bash call to the background after about 180 seconds, even with a longer timeout, and a forwarder built as one long foreground call then hands back an interim "still running" message instead of the result. Leave `wait` at its default timeout, and do not run it in the background. A `wait` that gives up or is stopped never stops or cancels the job; only `cancel` or the job's `--timeout` stops it.
 
 The subagent is a forwarder, not an orchestrator: one `task` launch, `wait` until the job is done, return the final output unchanged.
 
@@ -55,7 +58,7 @@ Leave `--model` and `--effort` unset unless asked. Reviews choose their own mode
 ## Rules that exist for a reason
 
 - **Never add `--resume` on your own initiative.** Resuming returns the earlier conversation's answer, which reads as a fresh result and is often about entirely different code.
-- **Never launch twice, and never retry `task`.** A failed launch returns its error; a retry starts a second job doing identical work. The companion's dedup guard will usually catch it, but do not rely on that. Repeating `wait` is fine: it only reads the job.
+- **Never launch twice, and never retry `task`.** A failed launch returns its error; a retry starts a second job doing identical work. The companion's dedup guard will usually catch it, but do not rely on that. Repeating `wait` is fine: it never stops or cancels the job.
 - **Never interpolate task text into the command line.** Always the quoted heredoc with a fresh random delimiter.
 - **Do not call** `review`, `look`, `research`, `survey`, `status`, `result`, `cancel`, or `doctor` from this subagent. Those belong to their own commands. `task` (once) and `wait` are the only calls.
 
