@@ -8,12 +8,16 @@ allowed-tools: Bash(node:*)
 node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" cancel $ARGUMENTS
 ```
 
-Cancellation writes a durable request first, then signals the job's monitor. The monitor stops agy's whole process group: SIGTERM, then SIGKILL after 5 seconds to anything still in the group, including children that outlived agy itself. It records the job as cancelled only after that.
+Cancellation writes a durable request first, then signals the job's monitor. agy runs under a supervisor that leads its process group, and the supervisor stops the whole group: SIGTERM, then SIGKILL after the grace period (5 seconds unless `AGY_KILL_GRACE_MS` sets another) to anything still in the group, including children that outlived agy itself. The monitor records the job as cancelled only after that.
 
-Before each signal the group is checked again to still be the job's: agy has not exited yet (the monitor is its parent, so its pid cannot have been reused), or the group has been seen without a gap since that was last true, or agy's pid still has the start time recorded for it. A group that cannot be shown to be the job's is not signalled, so a stale record cannot take down an unrelated process.
+Nothing is signalled that could be another process. The monitor's one signal goes to the supervisor, its own child, whose pid cannot be reused before the monitor has reaped it. The supervisor signals the group it leads, and while it stops agy it stays alive until nothing else is left in that group (or goes down with it under the final SIGKILL), so the group cannot be anybody else's.
 
-If the monitor is already gone, the companion runs the same teardown itself, but only while agy's own process still has its recorded start time. If agy has exited, or cannot be inspected, nothing is signalled and the output says so. Either way it then finalizes the record as cancelled, so a cancelled job never lingers as `running`.
+If the monitor is already gone, cancel signals nothing itself: the supervisor watches for the request, stops agy, and reports back, and cancel then records the job as cancelled. A job recorded by an earlier version, which has no supervisor, is stopped only while agy's own process still has its recorded start time; whatever agy left behind once it has exited cannot be identified, is not signalled, and the output says so.
 
-If the monitor cannot be inspected (some sandboxes forbid listing processes), it is not signalled. It finds the request on its own within a second.
+A job that was settled while agy was still running (its monitor died; `status` shows `(agy still running)`) is stopped the same way and keeps the outcome it was settled with. `--all` includes such jobs.
+
+If the monitor cannot be inspected (some sandboxes forbid listing processes), it is not signalled. It and the supervisor find the request on their own within a second.
+
+If stopping cannot be confirmed complete, cancel exits with code 1 and says what may be left, and `status` shows the job as `(processes may remain)`.
 
 Report the outcome. If the job had already finished, say so plainly instead of implying something was stopped.

@@ -88,7 +88,7 @@ Examples:
 
 ## Long-running jobs
 
-Commands wait for their result by default. Every job runs under its own monitor process, so if the waiting command is stopped (a terminal tool's time limit, Ctrl-C, a closed terminal), the job keeps running: the command prints the job id with the commands to pick it up again and exits with code `4`. Only `/agy:cancel` or the job's `--timeout` (default 30 minutes) stops a job, and either one stops agy's whole process group: SIGTERM, then SIGKILL after 5 seconds to anything still in it.
+Commands wait for their result by default. Every job runs under its own monitor process, so if the waiting command is stopped (a terminal tool's time limit, Ctrl-C, a closed terminal), the job keeps running: the command prints the job id with the commands to pick it up again and exits with code `4`. Only `/agy:cancel` or the job's `--timeout` (default 30 minutes) stops a job, and either one stops agy's whole process group: SIGTERM, then SIGKILL to anything still in it after a grace period of 5 seconds (`AGY_KILL_GRACE_MS` changes it). If that cannot be confirmed complete, the job says so: `/agy:status` shows it as `(processes may remain)`, and its result has a warning naming the process group.
 
 To wait in short steps instead, start with `--background` and then wait for the id it prints. Inside Claude Code that is the call below; from a terminal, use the full command that the still-running and stopped-waiting messages print.
 
@@ -98,7 +98,9 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" wait <job-id> [--timeout 
 
 `wait` returns as soon as the job finishes, printing exactly what `result` prints, with the same exit code a foreground run would give. Otherwise it gives up after `--timeout`, by default 150 seconds, which keeps one call under the roughly 180 seconds after which Claude Code moves a Bash call to the background. Then it says the job is still running, how long it has run and where its log is, and exits with code `3`; run it again. A `wait` that gives up or is stopped never stops or cancels the job.
 
-`wait`, like `status` and `result`, does write one thing: the outcome of a job that nobody is running any more. A job whose monitor exited without finalizing it is settled from its logs, and a job whose launch was interrupted before a monitor took it over is recorded as failed once it is 30 seconds old. A monitor counts as gone only on proof: its process no longer exists, or its pid now belongs to a process with a different start time. Where processes cannot be inspected (a sandbox that forbids `ps`), the job is treated as running, and `wait` times out with exit code `3` as usual.
+`wait`, like `status` and `result`, does write one thing: the outcome of a job that nobody is running any more. A job whose monitor exited without finalizing it is settled from its logs, and a job whose launch was interrupted before a monitor took it over is recorded as failed once it is 30 seconds old. Its output then says so (the reason ends `(monitor exited without finalizing)`, or says the job never started), and is still exactly what `result` prints. A monitor counts as gone only on proof: its process no longer exists, or its pid now belongs to a process with a different start time. Where processes cannot be inspected (a sandbox that forbids `ps`), the job is treated as running, and `wait` times out with exit code `3` as usual.
+
+A monitor can die while agy carries on (it was killed, say). Settling the job then records the outcome from the log as it stood, and that outcome stays, but the job does not pretend agy has stopped: `/agy:status` shows `(agy still running)`, or `(agy may still be running)` where processes cannot be inspected, and `/agy:cancel` (and `cancel --all`) still stops agy without changing the outcome. The job's deadline also still applies.
 
 | Exit code | Meaning |
 |---|---|
@@ -169,6 +171,8 @@ Job records, including prompts, diffs and responses, are kept locally under `~/.
 | "quota reached" / `RESOURCE_EXHAUSTED` | Your Antigravity quota is used up. Reviews that chose Carbon 4 automatically retry on agy's default model; otherwise wait for the reset shown in the message. |
 | "the change is too large to review" | The packet is over 300 KB. Narrow it with `--paths a.js,b.js` or `--base <ref>`. |
 | A job stays `running` | Check it with `/agy:status`. Stop it with `/agy:cancel <id>`. |
+| `(agy still running)` after a finished status | The job's monitor exited while agy carried on, and the job was settled from its log. `/agy:cancel <id>` stops agy; the recorded outcome stays. |
+| `(processes may remain)` | Stopping the job could not be confirmed complete. `/agy:result <id>` names the process group; look for what is left in it and stop it yourself. |
 | "Stopped waiting for … job", exit code 4 | The waiting command was stopped, not the job. Run the `wait` command it printed, or fetch the output later with `/agy:result <id>`. |
 
 ## Updating
@@ -209,6 +213,7 @@ Found a bug, or have an idea? [Open an issue](https://github.com/Opensenseapp/ag
 | `AGY_PLUGIN_STATE_DIR` | `~/.claude/plugins/data/agy-for-claude-code/state` | Where job records live |
 | `AGY_STALL_MS` | `600000` | Silence before a job is *reported* as quiet (never auto-cancelled) |
 | `AGY_DEDUP_WINDOW_MS` | `300000` | Window in which an identical job is treated as a duplicate |
+| `AGY_KILL_GRACE_MS` | `5000` | When a job is stopped, how long its processes get between SIGTERM and SIGKILL |
 | `AGY_MAX_MEDIA_BYTES` | `536870912` | Largest file `/agy:look` will accept |
 
 Job state is stored with `0700` directories and `0600` files — prompts, diffs, and model responses all live there. `prune --older-than 7d` clears finished records (see Privacy for the full command).
@@ -239,11 +244,17 @@ So `/agy:review` inlines the entire diff into the prompt and runs with **no tool
 
 ### Every job has a monitor
 
-Each job, foreground or background, gets its own short-lived monitor process — not a daemon. The monitor spawns agy, owns the timeout deadline, captures the exit code and terminating signal, classifies the outcome, and finalizes the record.
+Each job, foreground or background, gets its own short-lived monitor process — not a daemon. The monitor runs agy (under a supervisor, below), owns the timeout deadline, captures the exit code and terminating signal, classifies the outcome, and records it.
 
 Without one, nothing reaps the child: the exit code is lost the moment the launching process exits, and the runtime can only infer completion from an absent PID, which PID reuse makes unreliable. That is how jobs end up stuck at `running` forever. If a monitor dies anyway, the record reconciles from its logs the next time you list it.
 
-The launching process, the monitor and the commands that settle a dead job all write the same record, so every write holds a per-job lock across its read and its write, and a finished record is never changed again. A lock left by a process that died is taken over once that process is positively gone.
+Several processes write a job's state: the monitor, and the commands that settle a job nobody runs any more. So no file has two writers. The record is written only by the monitor once the job exists. The outcome is published once, from a complete file, with a hard link that fails if one is already there: the first outcome published is the one that stands, readers prefer it to the record, and nothing written afterwards changes a finished job. Which monitor runs a job is decided the same way, so a launch given up as interrupted can never be run by a monitor that turns up late. There is no lock, so no process ever has to decide that another one is dead, or merely slow, before it may write.
+
+### Stopping a job stops all of it
+
+agy runs under a small supervisor process, one per attempt, that leads agy's process group. Whatever agy starts stays in that group unless it moves itself to a group of its own. When the job is stopped (cancel, or the deadline), the supervisor stops the group: SIGTERM, then SIGKILL after the grace period to whatever is left, including children that outlived agy itself. The monitor records the outcome only after that.
+
+Nothing is signalled that could be another process. A process group's id is only reused once the group is empty and its leader is gone. While a job is being stopped, the supervisor stays alive until nothing else is left in its group, or goes down with it under the final SIGKILL, so the group it signals is always its own. The monitor's one signal, SIGTERM to the supervisor, goes to its own child, whose pid cannot be reused before the monitor has reaped it. When the monitor is gone, `cancel` signals nothing itself: the supervisor watches for the cancel request and the job's deadline. Only for a job recorded by an earlier version, which has no supervisor, does `cancel` signal agy's group directly, and only while agy's own process still has its recorded start time; anything left behind once agy has exited cannot be identified, is not signalled, and the job says so.
 
 ### Stopping the caller never stops the job
 
@@ -253,7 +264,7 @@ This exists because the foreground process used to be the monitor. Callers with 
 
 ### Duplicate jobs are structurally impossible
 
-Jobs are fingerprinted over kind, repo, prompt, model, effort, and resume target, and claimed with an atomic `mkdir`. An identical job already in flight returns the existing job id instead of starting a second one. `--force-new` overrides. A claim left by a job that has finished, or that nobody is running any more, is taken over by the next identical request.
+Jobs are fingerprinted over kind, repo, prompt, model, effort, and resume target, and claimed by renaming a directory into place, which succeeds for only one claimer. An identical job already in flight returns the existing job id instead of starting a second one. `--force-new` overrides. A claim left by a job that has finished, or that nobody is running any more, is taken over by the next identical request. The claim holds one file named after the job that holds it, and a claim is only ever removed by naming that job, so a takeover that runs late, however late, cannot remove a claim another request has taken since.
 
 ### Resume is never implicit
 

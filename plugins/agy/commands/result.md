@@ -18,4 +18,6 @@ Relay the output. If the job did not succeed, lead with the reason and the hint 
 - `timeout` — it hit the job deadline. Re-run narrower, or raise `--timeout`.
 - `cancelled` — someone stopped it.
 
+If the result says agy is still running under the job (its monitor died and the job was settled from its log), say so: the output may be incomplete, and `/agy:cancel <job-id>` stops agy. A `warning:` line about a process group means stopping the job could not be confirmed complete; pass it on.
+
 If the job is still running, say so and suggest checking back. Do not poll in a loop.
