@@ -85,14 +85,37 @@ export function jobIds(stateDir) {
   }
 }
 
-/** The record as stored on disk, without the reconcile step the CLI applies. */
-export function rawRecord(stateDir, jobId) {
+/** A job's directory in a state directory, found through its index entry. */
+export function jobDir(stateDir, jobId) {
   try {
     const repoKey = fs.readFileSync(path.join(stateDir, 'index', jobId), 'utf8').trim();
-    return JSON.parse(fs.readFileSync(path.join(stateDir, 'repos', repoKey, 'jobs', jobId, 'record.json'), 'utf8'));
+    return path.join(stateDir, 'repos', repoKey, 'jobs', jobId);
   } catch {
     return null;
   }
+}
+
+const readJsonFile = (file) => {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * The job as stored on disk, without the reconcile step the CLI applies: its
+ * published outcome once there is one, otherwise its record (with the monitor
+ * that took it over, once one has).
+ */
+export function rawRecord(stateDir, jobId) {
+  const dir = jobDir(stateDir, jobId);
+  if (!dir) return null;
+  const outcome = readJsonFile(path.join(dir, 'outcome.json'));
+  if (outcome) return outcome;
+  const record = readJsonFile(path.join(dir, 'record.json'));
+  const monitor = readJsonFile(path.join(dir, 'monitor.json'));
+  return record && monitor?.pid ? { ...record, monitorPid: monitor.pid } : record;
 }
 
 export async function waitFor(check, { timeoutMs = 30_000, what = 'condition' } = {}) {

@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { UsageError } from './args.mjs';
-import { checkpoint } from './checkpoints.mjs';
+import { checkpoint, testHooks } from './checkpoints.mjs';
 
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
@@ -133,8 +133,10 @@ export function jobPaths(repoKey, jobId) {
     prompt: path.join(dir, 'prompt.txt'),
     packet: path.join(dir, 'packet.md'),
     cancel: path.join(dir, 'cancel.request'),
-    // Held for the few milliseconds of each record update (see updateJob).
-    lock: path.join(dir, 'record.lock'),
+    // Created once, by the monitor that runs the job or by whoever gives its launch up.
+    monitor: path.join(dir, 'monitor.json'),
+    // Published once: the job's final record. Readers prefer it to record.json.
+    outcome: path.join(dir, 'outcome.json'),
   };
 }
 
@@ -148,8 +150,39 @@ export function writeJsonAtomic(filePath, value) {
   ensureDir(path.dirname(filePath));
   const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: FILE_MODE });
+  testHooks.beforeWrite?.();
   fs.renameSync(tmp, filePath);
   return filePath;
+}
+
+/**
+ * Write `value` to `filePath` unless the file already exists, atomically: the
+ * file appears complete or not at all, and of two processes publishing at once
+ * exactly one wins. A hard link to a fully written temp file fails with EEXIST
+ * when the name is taken, where a rename would silently replace it.
+ *
+ * @returns {{published: boolean, value: object|null}} what is stored now: `value`
+ *   if this call published it, otherwise what the first publisher wrote
+ */
+export function publishOnce(filePath, value) {
+  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  const fd = fs.openSync(tmp, 'wx', FILE_MODE);
+  try {
+    fs.writeSync(fd, `${JSON.stringify(value, null, 2)}\n`);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    testHooks.beforeWrite?.();
+    fs.linkSync(tmp, filePath);
+    return { published: true, value };
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    return { published: false, value: readJson(filePath) };
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 export function readJson(filePath) {

@@ -1,15 +1,22 @@
-// Job records are written by several processes at once (the launching process,
-// the monitor, waiters, status, cancel). These tests force the interleavings that
-// used to lose updates, deterministically, with a hook that pauses one writer
-// between its read and its write.
+// Job state is written by several processes at once (the monitor, waiters,
+// status, cancel). These tests drive the interleavings that used to lose or undo
+// an outcome, deterministically, by stopping writer processes at named
+// checkpoints (tests/fixtures/record-writer.mjs, lib/checkpoints.mjs).
+//
+// The invariant every test checks: once any writer has seen the job finished,
+// the job never changes again, and every writer ends up with the same outcome.
+//
+// Several of them stop a writer at points inside the record lock that 0.2.1's
+// successor used (`lock-inspected`, `lock-moved-aside`, `lock-busy`). The lock is
+// gone; those points no longer exist, a writer simply runs past them, and the
+// same interleavings must still leave the first outcome standing.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 
-import { exitedProcess, RECORD_WRITER, waitFor } from './helpers.mjs';
+import { deniedPsDir, exitedProcess, gated, RECORD_WRITER, sleep, waitFor } from './helpers.mjs';
 
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-records-'));
 process.env.AGY_PLUGIN_STATE_DIR = stateDir;
@@ -23,121 +30,178 @@ let counter = 0;
 const makeJob = (overrides = {}) =>
   jobs.createJob({ repoRoot: `/fake/records-${counter++}`, cwd: os.tmpdir(), kind: 'task', prompt: 'p', tools: false, stream: true, ...overrides });
 
-const stored = (record) => JSON.parse(fs.readFileSync(paths.jobPaths(record.repoKey, record.id).record, 'utf8'));
+const jobDirOf = (record) => paths.jobPaths(record.repoKey, record.id).dir;
+const stored = (record) => jobs.loadJob(record.id);
+const noPs = () => ({ PATH: `${deniedPsDir()}${path.delimiter}${process.env.PATH}` });
 
-/** Run one record write in its own process (tests/fixtures/record-writer.mjs). */
-function writer(name, op, jobId, { arg, pause = false, hookDir }) {
-  const child = spawn(process.execPath, [RECORD_WRITER, op, jobId, ...(arg === undefined ? [] : [String(arg)])], {
-    env: { ...process.env, AGY_PLUGIN_STATE_DIR: stateDir, HOOK_DIR: hookDir, HOOK_NAME: name, HOOK_PAUSE: pause ? '1' : '0' },
-    stdio: ['ignore', 'pipe', 'pipe'],
+/** A running job whose monitor is positively gone, as a crashed monitor leaves it. */
+async function orphanedJob() {
+  const gone = await exitedProcess(startTimeOf);
+  return jobs.saveJob({ ...makeJob(), status: 'running', monitorPid: gone.pid, monitorStartedAt: gone.startedAt });
+}
+
+/** A lock file naming a process that has exited, as a crashed writer of the earlier lock left it. */
+async function staleLock(record) {
+  const gone = await exitedProcess(startTimeOf);
+  fs.writeFileSync(path.join(jobDirOf(record), 'record.lock'), JSON.stringify({ pid: gone.pid, startedAt: gone.startedAt, token: 'dead', at: new Date().toISOString() }));
+}
+
+function writers() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-gates-'));
+  return (name, op, jobId, { arg, gates, marks, env } = {}) =>
+    gated({
+      name,
+      dir,
+      args: [RECORD_WRITER, op, jobId, ...(arg === undefined ? [] : [String(arg)])],
+      env: { ...process.env, AGY_PLUGIN_STATE_DIR: stateDir, ...env },
+      gates,
+      marks,
+    });
+}
+
+async function finished(...procs) {
+  const outs = await Promise.all(procs.map((proc) => proc.done));
+  for (const out of outs) assert.equal(out.code, 0, out.stderr);
+  return outs.map((out) => out.output);
+}
+
+/** Every writer that saw the job finished saw the job as it is stored now, and it is finished. */
+function assertFirstOutcomeStands(record, outputs) {
+  const final = stored(record);
+  assert.ok(jobs.isTerminal(final.status), `the job ended ${final.status}`);
+  for (const output of outputs.filter((out) => out && jobs.isTerminal(out.status))) {
+    assert.deepEqual(final, output, `a writer saw the job ${output.status}; it must never change after that, but it is now ${final.status}`);
+  }
+}
+
+describe('concurrent writers', { concurrency: true }, () => {
+  test('two writers breaking a stale lock, and a third writer, cannot overwrite the first outcome', async () => {
+    // Finding 1 of the second review: breakers A and B both judge a dead
+    // holder's lock stale; A breaks it, takes the lock and stops before writing;
+    // B moves A's lock aside; C takes the empty slot and stops before writing; B
+    // cannot put A's lock back and deletes it. A and C then both "held" the lock,
+    // and A's write replaced C's finished record.
+    const record = await orphanedJob();
+    await staleLock(record);
+    const writer = writers();
+    const a = writer('a', 'finalize', record.id, { arg: STATUS.SUCCEEDED, gates: ['lock-inspected', 'before-write'] });
+    await a.settle('to judge the dead holder stale');
+    const b = writer('b', 'finalize', record.id, { arg: STATUS.CANCELLED, gates: ['lock-inspected', 'lock-moved-aside'] });
+    await b.settle('to judge the dead holder stale');
+    a.go(); // break the stale lock, take the lock, stop before writing
+    await a.settle('to stop before writing');
+    b.go(); // move A's lock aside
+    await b.settle('to move the lock aside');
+    const c = writer('c', 'finalize', record.id, { arg: STATUS.FAILED, gates: ['before-write'] });
+    await c.settle('to stop before writing');
+    b.go(); // fail to restore A's lock, delete it
+    await waitFor(() => !fs.readdirSync(jobDirOf(record)).some((name) => name.startsWith('record.lock.stale-')), { what: 'B to give up restoring the lock' });
+    c.go();
+    await c.done;
+    a.go();
+    assertFirstOutcomeStands(record, await finished(a, b, c));
   });
-  let stdout = '';
-  let stderr = '';
-  child.stdout.on('data', (chunk) => (stdout += chunk));
-  child.stderr.on('data', (chunk) => (stderr += chunk));
-  let exited = false;
-  const done = new Promise((resolve) =>
-    child.on('close', (code) => {
-      exited = true;
-      resolve({ code, stdout, stderr, record: code === 0 ? JSON.parse(stdout) : null });
-    }),
-  );
-  return { done, hasExited: () => exited };
-}
 
-/**
- * A pauses after reading the record; B writes while A is paused (or, once the
- * record is locked, finds it busy and waits); then A is resumed.
- */
-async function interleave({ record, first, second }) {
-  const hookDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hook-'));
-  const a = writer('a', first.op, record.id, { arg: first.arg, pause: true, hookDir });
-  await waitFor(() => fs.existsSync(path.join(hookDir, 'a.paused')), { what: 'writer A to pause between its read and its write' });
-  const b = writer('b', second.op, record.id, { arg: second.arg, hookDir });
-  await waitFor(() => b.hasExited() || fs.existsSync(path.join(hookDir, 'b.blocked')), { what: 'writer B to write or to find the record locked' });
-  const bWroteWhileAWasPaused = b.hasExited();
-  fs.writeFileSync(path.join(hookDir, 'a.resume'), '');
-  const [outA, outB] = await Promise.all([a.done, b.done]);
-  assert.equal(outA.code, 0, outA.stderr);
-  assert.equal(outB.code, 0, outB.stderr);
-  return { a: outA.record, b: outB.record, bWroteWhileAWasPaused };
-}
+  test('a writer that cannot be inspected and has been busy for over ten seconds cannot have its write overtaken and then land on a finished job', async () => {
+    // Finding 2: with ps denied, a holder over ten seconds old was presumed dead
+    // and its lock taken while it was still about to write.
+    const record = await orphanedJob();
+    const writer = writers();
+    const a = writer('a', 'progress', record.id, { gates: ['before-write'] });
+    await a.settle('to stop before writing');
+    const lock = path.join(jobDirOf(record), 'record.lock');
+    if (fs.existsSync(lock)) fs.utimesSync(lock, new Date(Date.now() - 11_000), new Date(Date.now() - 11_000));
+    const b = writer('b', 'finalize', record.id, { arg: STATUS.FAILED, env: noPs() });
+    const [bOut] = await finished(b);
+    a.go();
+    const [aOut] = await finished(a);
+    assertFirstOutcomeStands(record, [bOut, aOut]);
+    assert.equal(stored(record).status, STATUS.FAILED);
+  });
 
-describe('concurrent record writes', { concurrency: true }, () => {
-  test('the launching process recording the monitor cannot undo the monitor finalizing the job', async () => {
+  test('a writer that waited ten seconds for its turn cannot have its write overtaken and then land on a finished job', { timeout: 60_000 }, async () => {
+    // Finding 2, second half: a lock's age was taken from its temp file, written
+    // before the wait, so a writer that had waited ten seconds held a lock that
+    // already looked stale to a writer that could not inspect it.
+    const record = await orphanedJob();
+    const writer = writers();
+    const holder = writer('h', 'progress', record.id, { gates: ['before-write'] });
+    await holder.settle('to stop before writing');
+    const waiter = writer('c', 'progress', record.id, { gates: ['before-write'], marks: ['lock-busy'] });
+    await waitFor(() => waiter.marked('lock-busy') || waiter.pausedAt() || waiter.exited(), { what: 'C to find the job busy, or to reach its write' });
+    await sleep(10_500);
+    holder.go();
+    await holder.done;
+    await waiter.settle('to stop before writing');
+    const d = writer('d', 'finalize', record.id, { arg: STATUS.FAILED, env: noPs() });
+    const [dOut] = await finished(d);
+    waiter.go();
+    const outputs = await finished(holder, waiter);
+    assertFirstOutcomeStands(record, [dOut, ...outputs]);
+    assert.equal(stored(record).status, STATUS.FAILED);
+  });
+
+  test('a progress write that lands after the job finished does not change it', async () => {
+    // The first review's case: the monitor's own stale write undoing its outcome.
     const record = jobs.saveJob({ ...makeJob(), status: 'running', monitorPid: process.pid, monitorStartedAt: startTimeOf(process.pid) });
-    const { b } = await interleave({
-      record,
-      first: { op: 'record-monitor', arg: 4242 },
-      second: { op: 'finalize' },
-    });
-    const final = stored(record);
-    assert.equal(final.status, STATUS.SUCCEEDED, 'a finalized job must never move back to running');
-    assert.equal(final.exitCode, 0);
-    assert.equal(final.attempts.length, 1);
-    assert.deepEqual(final, b, 'the record the monitor finalized is the one that stays');
+    const writer = writers();
+    const a = writer('a', 'progress', record.id, { gates: ['before-write'] });
+    await a.settle('to stop before writing');
+    // B writes while A is stopped (or, where writes take turns, waits for A's).
+    const b = writer('b', 'finalize', record.id, { marks: ['lock-busy'] });
+    await waitFor(() => b.exited() || b.marked('lock-busy'), { what: 'B to write, or to wait its turn' });
+    a.go();
+    const [aOut, bOut] = await finished(a, b);
+    assertFirstOutcomeStands(record, [bOut, aOut]);
+    assert.equal(stored(record).status, STATUS.SUCCEEDED);
+    assert.equal(stored(record).exitCode, 0);
   });
 
-  test('a finalized record stays as the first finalizer left it, whoever writes after', async () => {
-    // B settles a job whose monitor is positively gone while A, the monitor
-    // stand-in, is between reading and writing its own final record.
-    const gone = await exitedProcess(startTimeOf);
-    const record = jobs.saveJob({ ...makeJob(), status: 'running', monitorPid: gone.pid, monitorStartedAt: gone.startedAt });
-    const { a, b } = await interleave({
-      record,
-      first: { op: 'finalize' },
-      second: { op: 'reconcile' },
-    });
-    assert.ok(jobs.isTerminal(a.status) && jobs.isTerminal(b.status), 'both writers saw a terminal record');
-    // Each writer saw the record terminal; neither may have its view replaced afterwards.
-    assert.deepEqual(stored(record), a, 'the first terminal record written is the one that stays');
-    assert.deepEqual(stored(record), b, 'once a writer has seen the record terminal, it never changes again');
+  test('a monitor finalizing and a waiter settling the same job agree on one outcome', async () => {
+    const record = await orphanedJob();
+    const writer = writers();
+    const a = writer('a', 'finalize', record.id, { gates: ['before-write'] });
+    await a.settle('to stop before writing');
+    const b = writer('b', 'reconcile', record.id, { marks: ['lock-busy'] });
+    await waitFor(() => b.exited() || b.marked('lock-busy'), { what: 'B to write, or to wait its turn' });
+    a.go();
+    const [aOut, bOut] = await finished(a, b);
+    assert.ok(jobs.isTerminal(aOut.status) && jobs.isTerminal(bOut.status), 'both writers saw the job finished');
+    assertFirstOutcomeStands(record, [aOut, bOut]);
   });
 });
 
-describe('terminal records are final', () => {
-  test('saving a non-terminal record over a terminal one leaves the terminal record as it was', () => {
+describe('finished jobs are final', () => {
+  test('saving a running record over a finished one leaves it as it was', () => {
     const record = makeJob();
     const done = jobs.saveJob({ ...record, status: STATUS.SUCCEEDED, exitCode: 0, reason: 'completed', usage: { total_tokens: 2 } });
     jobs.saveJob({ ...record, status: 'running', monitorPid: 4242 });
     assert.deepEqual(stored(record), done);
   });
 
-  test('a patch to a terminal record changes nothing', () => {
+  test('a patch to a finished job changes nothing', () => {
     const record = makeJob();
     const done = jobs.saveJob({ ...record, status: STATUS.CANCELLED, reason: 'cancelled by request' });
     jobs.patchJob(record.id, { monitorPid: 4242, status: 'running' });
     assert.deepEqual(stored(record), done);
   });
-});
 
-describe('the record lock', () => {
-  test('a lock left by a process that died is taken over, not waited on forever', async () => {
+  test('a published outcome is what every reader sees, whatever the record says afterwards', () => {
     const record = makeJob();
-    const gone = await exitedProcess(startTimeOf);
-    const lock = path.join(paths.jobPaths(record.repoKey, record.id).dir, 'record.lock');
-    fs.writeFileSync(lock, JSON.stringify({ pid: gone.pid, startedAt: gone.startedAt, token: 'dead', at: Date.now() }));
-    const started = Date.now();
-    const saved = jobs.patchJob(record.id, { label: 'after a dead holder' });
-    assert.equal(saved.label, 'after a dead holder');
-    assert.ok(Date.now() - started < 5000, 'a dead holder is recognized at once');
-    assert.equal(fs.existsSync(lock), false, 'the lock is released afterwards');
+    const final = jobs.finalizeJob(record.repoKey, record.id, { status: STATUS.FAILED, reason: 'first' });
+    const again = jobs.finalizeJob(record.repoKey, record.id, { status: STATUS.SUCCEEDED, reason: 'second' });
+    assert.deepEqual(again, final, 'the second outcome is not published');
+    fs.writeFileSync(paths.jobPaths(record.repoKey, record.id).record, JSON.stringify({ ...record, status: 'running' }));
+    assert.deepEqual(stored(record), final);
+    assert.equal(stored(record).reason, 'first');
   });
 
-  test('a lock held by a live process is waited on and not broken', async () => {
+  test('no lock is involved: a lock file left by an earlier version blocks nothing', async () => {
     const record = makeJob();
-    const lock = path.join(paths.jobPaths(record.repoKey, record.id).dir, 'record.lock');
-    // This process stands in for a live holder; a writer in another process must wait for it.
-    fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, startedAt: startTimeOf(process.pid), token: 'live', at: Date.now() }));
-    const hookDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hook-'));
-    const b = writer('b', 'finalize', record.id, { hookDir });
-    await waitFor(() => fs.existsSync(path.join(hookDir, 'b.blocked')), { what: 'the writer to find the record locked' });
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    assert.equal(b.hasExited(), false, 'a live holder is not broken');
-    assert.equal(stored(record).status, 'starting');
-    fs.rmSync(lock);
-    const out = await b.done;
-    assert.equal(out.code, 0, out.stderr);
-    assert.equal(stored(record).status, STATUS.SUCCEEDED);
+    fs.writeFileSync(path.join(jobDirOf(record), 'record.lock'), JSON.stringify({ pid: process.pid, startedAt: startTimeOf(process.pid), token: 'live', at: new Date().toISOString() }));
+    const started = Date.now();
+    assert.equal(jobs.patchJob(record.id, { label: 'with a lock file present' }).label, 'with a lock file present');
+    assert.equal(jobs.finalizeJob(record.repoKey, record.id, { status: STATUS.SUCCEEDED, reason: 'completed' }).status, STATUS.SUCCEEDED);
+    assert.ok(Date.now() - started < 1000);
   });
 });

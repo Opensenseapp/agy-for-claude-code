@@ -1,58 +1,39 @@
 #!/usr/bin/env node
-// Performs one job-record write in its own process, for the interleaving tests.
+// Performs one job-state write in its own process, for the interleaving tests.
 //
 //   node record-writer.mjs <op> <job-id> [arg]
 //
 // ops:
-//   record-monitor <pid>  what the launching process writes once the monitor is up
-//   finalize              what the monitor writes when agy has finished
-//   reconcile             what status/result/wait write for a job nobody runs
+//   progress            what the monitor writes while agy runs
+//   finalize [status]   what the monitor writes when agy has finished (default: succeeded)
+//   reconcile           what status/result/wait write for a job nobody runs
 //
-// Environment:
-//   AGY_PLUGIN_STATE_DIR  the state directory
-//   HOOK_DIR, HOOK_NAME   with HOOK_PAUSE=1: after reading the record and before
-//                         writing it, create <HOOK_DIR>/<HOOK_NAME>.paused and block
-//                         until <HOOK_DIR>/<HOOK_NAME>.resume exists. Without
-//                         HOOK_PAUSE: create <HOOK_DIR>/<HOOK_NAME>.blocked when
-//                         the record turns out to be locked by another process.
-// Prints the record this process ended up with, as JSON.
-import fs from 'node:fs';
-import path from 'node:path';
-
+// The test stops it at named points through AGY_TEST_GATE_DIR, AGY_TEST_GATE_NAME,
+// AGY_TEST_GATES and AGY_TEST_MARKS (see plugins/agy/scripts/lib/checkpoints.mjs).
+// AGY_PLUGIN_STATE_DIR is the state directory. Prints the job as this process's
+// call returned it, as JSON.
 const [op, jobId, arg] = process.argv.slice(2);
 const jobs = await import('../../plugins/agy/scripts/lib/jobs.mjs');
-const { HOOK_DIR: dir, HOOK_NAME: name } = process.env;
-
-const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-if (dir && name) {
-  if (process.env.HOOK_PAUSE === '1') {
-    jobs.testHooks.beforeWrite = () => {
-      jobs.testHooks.beforeWrite = null;
-      fs.writeFileSync(path.join(dir, `${name}.paused`), '');
-      const giveUpAt = Date.now() + 30_000;
-      while (!fs.existsSync(path.join(dir, `${name}.resume`)) && Date.now() < giveUpAt) sleepSync(10);
-    };
-  }
-  jobs.testHooks.lockBusy = () => fs.writeFileSync(path.join(dir, `${name}.blocked`), '');
-}
 
 const record = jobs.loadJob(jobId);
 let result;
 switch (op) {
-  case 'record-monitor':
-    result = jobs.recordMonitor(record, Number(arg), 'Thu Jan  1 00:00:00 1970');
+  case 'progress':
+    result = jobs.patchJob(jobId, { status: 'running', agyPid: 4242, agyPgid: 4242, note: 'written while agy ran' });
     break;
-  case 'finalize':
+  case 'finalize': {
+    const status = arg ?? 'succeeded';
     result = jobs.finalizeJob(record.repoKey, record.id, {
-      status: 'succeeded',
-      reason: 'completed',
-      exitCode: 0,
+      status,
+      reason: `${status} (written by writer ${process.env.AGY_TEST_GATE_NAME ?? process.pid})`,
+      exitCode: status === 'succeeded' ? 0 : 1,
       signal: null,
-      attempts: [{ model: 'agy-default', status: 'succeeded', reason: 'completed' }],
+      attempts: [{ model: 'agy-default', status, reason: status }],
       modelUsed: 'agy-default',
       usage: { total_tokens: 2 },
     });
     break;
+  }
   case 'reconcile':
     result = jobs.reconcile(record);
     break;

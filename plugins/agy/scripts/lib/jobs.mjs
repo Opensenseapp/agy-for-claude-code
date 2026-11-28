@@ -4,7 +4,7 @@
  * Every job, foreground or background, gets its own short-lived monitor
  * process. The monitor — not a daemon, not the Claude session — spawns agy,
  * owns the timeout deadline, captures the exit code and terminating signal,
- * classifies the outcome, and finalizes the record atomically.
+ * classifies the outcome, and records it.
  *
  * A foreground run only waits on the record. It used to be the monitor itself,
  * so a caller with a short command timeout that sent it SIGTERM cancelled the
@@ -15,11 +15,22 @@
  * from an absent PID, which PID reuse makes unreliable. That guessing game is
  * how a finished job ends up reported as permanently "running".
  *
- * Several processes write a job's record: the launching process, the monitor,
- * and `wait`, `status`, `result` and `cancel` when they settle a job nobody is
- * running any more. Every write goes through `updateJob`, which holds a per-job
- * lock across its read and its write, and a terminal record is never changed
- * again: the first outcome recorded is the one that stands.
+ * Who writes what. Every file in a job's directory has a single writer, or is
+ * created once and never changed, so no write needs a lock and no process ever
+ * has to decide that another one is dead before it may write:
+ *
+ * - record.json: the job as it was asked for, then its progress. Written by
+ *   createJob, then only by the job's monitor.
+ * - monitor.json: who runs the job. Created once, exclusively: by the monitor
+ *   that takes the job over, or, for a launch nobody will ever take over, by
+ *   whoever gives it up (then a monitor that starts late finds the slot taken
+ *   and does not run agy).
+ * - outcome.json: the job's final record. Published once, exclusively, from a
+ *   complete file: the first outcome published is the one that stands, and
+ *   readers prefer it to record.json, so nothing written afterwards changes a
+ *   finished job. The monitor publishes it; so do the launching process, and
+ *   `wait`, `status`, `result` and `cancel`, for a job nobody runs any more.
+ * - cancel.request: written by `cancel`, read by the monitor.
  *
  * A job is only settled on proof that nobody runs it: its monitor's pid is gone,
  * or now belongs to another process. When processes cannot be inspected (a
@@ -27,13 +38,12 @@
  */
 
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { buildAgyArgs, resolveAgyBinary } from './agy.mjs';
-import { testHooks } from './checkpoints.mjs';
+import { checkpoint, testHooks } from './checkpoints.mjs';
 import { STATUS, TERMINAL_STATUSES, classifyOutcome, detectModelRefusal } from './outcome.mjs';
 import {
   claimFingerprint,
@@ -43,6 +53,7 @@ import {
   listJobIds,
   listRepoKeys,
   newJobId,
+  publishOnce,
   readIndexEntry,
   readJson,
   releaseFingerprint,
@@ -52,7 +63,9 @@ import {
   writeIndexEntry,
   writeJsonAtomic,
 } from './paths.mjs';
-import { PROCESS, ownStartTime, processState, signalPid, startTimeOf, terminateGroup } from './process.mjs';
+import { PROCESS, ownStartTime, pidExists, processState, signalPid, startTimeOf, terminateGroup } from './process.mjs';
+
+export { testHooks };
 
 const COMPANION = path.resolve(fileURLToPath(new URL('../agy-companion.mjs', import.meta.url)));
 const MONITOR_MARKER = 'agy-companion.mjs';
@@ -69,22 +82,19 @@ export const DEFAULT_DEDUP_WINDOW_MS = Number(process.env.AGY_DEDUP_WINDOW_MS ??
 export const KILL_GRACE_MS = positive(process.env.AGY_KILL_GRACE_MS, 5000);
 /**
  * How long a job may sit in "starting" without a monitor before its launch
- * counts as abandoned. A monitor records itself within a second of being
+ * counts as abandoned. A monitor takes its job over within a second of being
  * launched, so a job still without one after this long never got one.
  */
 export const STARTING_GRACE_MS = 30_000;
+/** How long the launching process waits for its monitor to take the job over. */
+const TAKEOVER_WAIT_MS = 10_000;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function positive(value, fallback) {
   const number = Number(value);
   return Number.isFinite(number) && number > 0 ? number : fallback;
 }
-
-/**
- * Test seams (see checkpoints.mjs), unset in normal use. `beforeWrite` runs
- * inside a record update, after the read and before the write; `lockBusy` runs
- * when a record update finds the record locked by another process.
- */
-export { testHooks };
 
 export function isTerminal(status) {
   return TERMINAL_STATUSES.has(status);
@@ -165,7 +175,6 @@ export function createJob(spec) {
     usage: null,
   };
 
-  // Nobody else knows this id yet, so the first write needs no lock.
   writeJsonAtomic(paths.record, record);
   writeIndexEntry(id, repoKey);
   return record;
@@ -177,196 +186,107 @@ export function discardJob(record) {
   removeIndexEntry(record.id);
 }
 
+// ---------------------------------------------------------------------------
+// Reading and writing a job
+
+/**
+ * The job as it stands: its published outcome once there is one, which never
+ * changes again; until then its record, with the monitor that took it over.
+ */
+export function readJob(repoKey, jobId) {
+  const paths = jobPaths(repoKey, jobId);
+  const outcome = readJson(paths.outcome);
+  if (outcome) return outcome;
+  const record = readJson(paths.record);
+  // A record finished before outcome files existed (0.2.1) is final as it is.
+  if (!record || isTerminal(record.status)) return record;
+  const monitor = readJson(paths.monitor);
+  if (!monitor) return record;
+  if (monitor.abandoned) return { ...record, launchAbandoned: true };
+  return { ...record, monitorPid: monitor.pid, monitorStartedAt: monitor.startedAt ?? null };
+}
+
 export function loadJob(jobId) {
   const repoKey = readIndexEntry(jobId);
   if (!repoKey) return null;
-  return readJson(jobPaths(repoKey, jobId).record);
-}
-
-// ---------------------------------------------------------------------------
-// Record updates
-
-/** A normal critical section takes a few milliseconds; only look at the holder after this. */
-const LOCK_CHECK_AFTER_MS = 200;
-const LOCK_CHECK_EVERY_MS = 250;
-/** A holder that cannot be inspected is presumed dead once its lock is this old. */
-const LOCK_STALE_MS = 10_000;
-/** A live holder this slow is stuck: fail rather than wait forever. */
-const LOCK_GIVE_UP_MS = 15_000;
-
-let holdingLock = false;
-
-function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-/** The lock file's identity and holder, read through one descriptor so they match. */
-function readLock(lockPath) {
-  let fd;
-  try {
-    fd = fs.openSync(lockPath, 'r');
-    const stats = fs.fstatSync(fd);
-    let info = null;
-    try {
-      info = JSON.parse(fs.readFileSync(fd, 'utf8'));
-    } catch {
-      /* unreadable: judged by age alone */
-    }
-    return { ino: stats.ino, ageMs: Date.now() - stats.mtimeMs, info };
-  } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
-}
-
-/** Is the process that holds this lock positively gone, or (if it cannot be inspected) long gone? */
-function holderGone({ info, ageMs }) {
-  if (!info || !Number.isInteger(info.pid)) return ageMs > LOCK_STALE_MS;
-  // This process holds no lock while waiting for one, so a lock naming its pid
-  // was left by an earlier process that had the same pid.
-  if (info.pid === process.pid) return true;
-  const state = processState(info.pid, info.startedAt ?? null);
-  if (state === PROCESS.GONE || state === PROCESS.REPLACED) return true;
-  if (state === PROCESS.UNKNOWN) return ageMs > LOCK_STALE_MS;
-  return false;
+  return readJob(repoKey, jobId);
 }
 
 /**
- * Remove a stale lock without removing a fresh one that replaced it in the
- * meantime: move it aside, check it is the file judged stale, put it back if not.
- */
-function breakLock(lockPath, holder) {
-  const aside = `${lockPath}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
-  try {
-    fs.renameSync(lockPath, aside);
-  } catch {
-    return; // released, or broken by someone else, meanwhile
-  }
-  try {
-    if (fs.lstatSync(aside).ino !== holder.ino) {
-      try {
-        fs.linkSync(aside, lockPath);
-      } catch {
-        /* the slot was taken again; that lock stands */
-      }
-    }
-  } finally {
-    fs.rmSync(aside, { force: true });
-  }
-}
-
-/**
- * Take the lock: a hard link to a fully written file naming this process, so
- * the lock appears atomically and is never seen half written.
- */
-function acquireLock(lockPath) {
-  const token = randomBytes(8).toString('hex');
-  const tmp = `${lockPath}.${process.pid}.${token}.tmp`;
-  const holder = { pid: process.pid, startedAt: ownStartTime(), token, at: new Date().toISOString() };
-  fs.writeFileSync(tmp, JSON.stringify(holder), { mode: 0o600 });
-  try {
-    const began = Date.now();
-    let nextCheck = began + LOCK_CHECK_AFTER_MS;
-    let pause = 1;
-    let reported = false;
-    for (;;) {
-      try {
-        fs.linkSync(tmp, lockPath);
-        return token;
-      } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-      }
-      if (!reported) {
-        reported = true;
-        testHooks.lockBusy?.();
-      }
-      const now = Date.now();
-      if (now >= nextCheck) {
-        nextCheck = now + LOCK_CHECK_EVERY_MS;
-        const current = readLock(lockPath);
-        if (current && holderGone(current)) {
-          breakLock(lockPath, current);
-          continue;
-        }
-        if (now - began > LOCK_GIVE_UP_MS) {
-          throw new Error(`the job record is locked by process ${current?.info?.pid ?? 'unknown'}, which has held it for over ${LOCK_GIVE_UP_MS / 1000}s`);
-        }
-      }
-      sleepSync(pause);
-      pause = Math.min(pause * 2, 20);
-    }
-  } finally {
-    fs.rmSync(tmp, { force: true });
-  }
-}
-
-function releaseLock(lockPath, token) {
-  if (readLock(lockPath)?.info?.token === token) fs.rmSync(lockPath, { force: true });
-}
-
-function withJobLock(paths, fn) {
-  // Never nested: a process holding two job locks could deadlock with another.
-  if (holdingLock) throw new Error('job record updates cannot be nested');
-  let token;
-  try {
-    token = acquireLock(paths.lock);
-  } catch (error) {
-    if (error.code === 'ENOENT') return null; // the job directory is gone
-    throw error;
-  }
-  holdingLock = true;
-  try {
-    return fn();
-  } finally {
-    holdingLock = false;
-    releaseLock(paths.lock, token);
-  }
-}
-
-/**
- * Change a job record under its lock: read it, derive the next version, write it.
- * The one rule every writer shares: a terminal record is final, so a finished
- * job's status is never replaced and its result fields are never dropped.
- * Keep `change` quick and free of process inspection; it runs under the lock.
+ * Change the record. Only the job's monitor (and createJob before it) writes
+ * the record, so a read, change and write cannot interleave with another
+ * writer's. A finished job is returned as it is: its outcome is what readers see.
  *
  * @param {(current: object) => object|null} change  the next record, or null to leave it as it is
- * @returns {object|null} the record as stored afterwards, or null if there is none
+ * @returns {object|null} the job as it stands afterwards, or null if there is none
  */
-export function updateJob(repoKey, jobId, change) {
+function writeRecord(repoKey, jobId, change) {
   const paths = jobPaths(repoKey, jobId);
-  if (!fs.existsSync(paths.record)) return null;
-  return withJobLock(paths, () => {
-    const current = readJson(paths.record);
-    if (!current) return null;
-    if (isTerminal(current.status)) return current;
-    const next = change(current);
-    if (!next || next === current) return current;
-    testHooks.beforeWrite?.({ current, next });
+  const current = readJson(paths.record);
+  if (!current) return null;
+  if (isTerminal(current.status) || fs.existsSync(paths.outcome)) return readJob(repoKey, jobId);
+  const next = change(current);
+  if (next && next !== current) {
+    checkpoint('before-write');
     writeJsonAtomic(paths.record, next);
-    return next;
-  });
+  }
+  return readJob(repoKey, jobId);
 }
 
-/** Replace a record (under the lock, and never over a terminal one). */
+/** Replace a record, unless the job has finished. For tests and tools that build records by hand. */
 export function saveJob(record) {
-  return updateJob(record.repoKey, record.id, () => record);
+  return writeRecord(record.repoKey, record.id, () => record);
 }
 
 export function patchJob(jobId, patch) {
   const repoKey = readIndexEntry(jobId);
   if (!repoKey) return null;
-  return updateJob(repoKey, jobId, (current) => ({ ...current, ...patch }));
+  return writeRecord(repoKey, jobId, (current) => ({ ...current, ...patch }));
 }
 
 /**
- * Record a job's outcome. The first outcome recorded is the one that stands: a
- * job that is already terminal is returned as it is.
+ * Publish a job's outcome: the record as it stands with `fields` over it. The
+ * first outcome published is the one that stands, so a job that is already
+ * finished is returned as it is, and so is the job when `fields` (a function of
+ * the current record) returns null.
  */
-export function finalizeJob(repoKey, jobId, patch) {
-  const stored = updateJob(repoKey, jobId, (current) => ({ ...current, ...patch, finishedAt: new Date().toISOString() }));
-  if (stored && isTerminal(stored.status)) cleanUp(stored);
+export function finalizeJob(repoKey, jobId, fields) {
+  const paths = jobPaths(repoKey, jobId);
+  const current = readJob(repoKey, jobId);
+  if (!current || isTerminal(current.status)) return current;
+  const patch = typeof fields === 'function' ? fields(current) : fields;
+  if (!patch) return current;
+  const { launchAbandoned: _, ...rest } = current;
+  const final = { ...rest, ...patch, finishedAt: new Date().toISOString() };
+  if (!isTerminal(final.status)) throw new Error(`not an outcome: ${final.status}`);
+  checkpoint('before-write');
+  let stored;
+  try {
+    stored = publishOnce(paths.outcome, final).value;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null; // the job directory is gone
+    throw error;
+  }
+  if (stored) cleanUp(stored);
   return stored;
+}
+
+/**
+ * Give up a launch that no monitor took over: take the monitor slot so none
+ * ever can, then publish `fields` as its outcome. Returns null, publishing
+ * nothing, if a monitor took the job over first: then that monitor runs it.
+ */
+function abandonJob(record, fields) {
+  const paths = jobPaths(record.repoKey, record.id);
+  let owner;
+  try {
+    owner = publishOnce(paths.monitor, { abandoned: true, at: new Date().toISOString(), by: process.pid }).value;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  if (!owner?.abandoned) return null;
+  return finalizeJob(record.repoKey, record.id, fields);
 }
 
 /**
@@ -391,7 +311,7 @@ export const JOB_STATE = {
   TERMINAL: 'terminal',
   /** No monitor recorded yet, and the launch is still within its grace period. */
   LAUNCHING: 'launching',
-  /** No monitor ever recorded, and the grace period is over: its launch was interrupted. */
+  /** No monitor took it over, and none will: its launch was interrupted, or given up. */
   ABANDONED: 'abandoned',
   /** Its monitor is the recorded process. */
   ALIVE: 'alive',
@@ -410,12 +330,13 @@ const hasMonitor = (record) => Number.isInteger(record.monitorPid) && record.mon
  *
  * A bare pid check is not enough: pids are reused. A monitor that died without
  * finalizing (reboot, SIGKILL) left a job reading "running (quiet 603h)" for
- * weeks because its pid now belonged to an unrelated login shell. Records carry
- * the monitor's start time; records written before that field existed fall
- * back to finding the companion script in the pid's command line.
+ * weeks because its pid now belonged to an unrelated login shell. Monitors
+ * record their start time; records written before that existed fall back to
+ * finding the companion script in the pid's command line.
  */
 export function jobState(record, now = Date.now()) {
   if (isTerminal(record.status)) return JOB_STATE.TERMINAL;
+  if (record.launchAbandoned) return JOB_STATE.ABANDONED;
   if (!hasMonitor(record)) {
     // A running record always names its monitor; without one nothing will finalize it.
     if (record.status !== 'starting') return JOB_STATE.DEAD;
@@ -440,7 +361,7 @@ export function findDuplicate(repoKey, fingerprint, { windowMs = DEFAULT_DEDUP_W
   const now = Date.now();
   for (const jobId of listJobIds(repoKey)) {
     if (jobId === exclude) continue;
-    const record = readJson(jobPaths(repoKey, jobId).record);
+    const record = readJob(repoKey, jobId);
     if (!record || record.fingerprint !== fingerprint) continue;
     const age = now - Date.parse(record.createdAt);
     if (!Number.isFinite(age) || age > windowMs) continue;
@@ -478,7 +399,8 @@ function claimHolderIsDone(jobId) {
 // Launching
 
 /**
- * Start the monitor that will own this job for its lifetime, and record it.
+ * Start the monitor that will own this job for its lifetime, and wait until it
+ * has taken the job over.
  *
  * The monitor is started through a short-lived launcher process (`__launch`)
  * that exits at once, so the monitor ends up in its own session and process
@@ -491,25 +413,37 @@ export async function spawnMonitor(record) {
   const pid = Number.parseInt(launched.stdout.trim(), 10);
   if (!Number.isInteger(pid) || pid <= 1) {
     const detail = launched.error?.message || launched.stderr.trim() || 'the launcher printed no pid';
-    finalizeJob(record.repoKey, record.id, { status: STATUS.FAILED, reason: `could not start the job monitor: ${detail}`, hint: null });
+    const failed = abandonJob(record, { status: STATUS.FAILED, reason: `could not start the job monitor: ${detail}`, hint: null });
+    // A monitor took the job over after all: it is running.
+    if (!failed) return readJob(record.repoKey, record.id) ?? record;
     throw new Error(`could not start the job monitor: ${detail}`);
   }
-  return recordMonitor(record, pid, startTimeOf(pid));
+  return awaitTakeover(record, pid);
 }
 
 /**
- * What the launching process records once its monitor is up. The monitor
- * records itself too, possibly first; a job its monitor has already finished
- * stays finished.
+ * Wait for the monitor to take the job over. A monitor that exits without
+ * having done so never will: its launch is given up at once rather than after
+ * the startup grace period.
  */
-export function recordMonitor(record, pid, monitorStartedAt) {
-  const stored = updateJob(record.repoKey, record.id, (current) => ({
-    ...current,
-    monitorPid: pid,
-    monitorStartedAt: current.monitorPid === pid && current.monitorStartedAt ? current.monitorStartedAt : monitorStartedAt,
-    ...(current.status === 'starting' ? { status: 'running', startedAt: current.startedAt ?? new Date().toISOString() } : {}),
-  }));
-  return stored ?? record;
+async function awaitTakeover(record, pid) {
+  const paths = jobPaths(record.repoKey, record.id);
+  const settledOrTaken = () => fs.existsSync(paths.monitor) || fs.existsSync(paths.outcome);
+  const giveUpAt = Date.now() + TAKEOVER_WAIT_MS;
+  while (!settledOrTaken() && Date.now() < giveUpAt) {
+    if (!pidExists(pid)) {
+      if (!settledOrTaken()) {
+        abandonJob(record, {
+          status: STATUS.FAILED,
+          reason: 'the job monitor exited before it took the job over',
+          hint: 'run the job again; if this keeps happening, report it with the job id',
+        });
+      }
+      break;
+    }
+    await sleep(20);
+  }
+  return readJob(record.repoKey, record.id) ?? record;
 }
 
 /**
@@ -565,10 +499,10 @@ let monitorCancel = false;
 const cancelRequested = (paths) => monitorCancel || fs.existsSync(paths.cancel);
 
 /**
- * The monitor's entry point. It records its own identity before anything else
- * (so a waiter never sees a running job without a monitor), never runs a job
- * that was settled before it got to it, and finalizes a failure of its own on
- * the record rather than leaving the job "running".
+ * The monitor's entry point. It takes the job over before anything else, and
+ * never runs a job that somebody else took over or gave up, or that has
+ * finished. A failure of its own is recorded as the job's outcome rather than
+ * leaving the job "running".
  */
 export async function runMonitor(repoKey, jobId) {
   // For the monitor's whole life, not just while agy runs: a cancel that lands
@@ -580,11 +514,15 @@ export async function runMonitor(repoKey, jobId) {
   const signals = ['SIGTERM', 'SIGINT', 'SIGHUP'];
   for (const name of signals) process.on(name, onSignal);
   try {
-    const startedAt = ownStartTime();
-    const record = updateJob(repoKey, jobId, (current) => ({
+    const paths = jobPaths(repoKey, jobId);
+    const me = { pid: process.pid, startedAt: ownStartTime(), at: new Date().toISOString() };
+    if (!publishOnce(paths.monitor, me).published) return readJob(repoKey, jobId);
+    const record = writeRecord(repoKey, jobId, (current) => ({
       ...current,
-      monitorPid: process.pid,
-      monitorStartedAt: startedAt ?? (current.monitorPid === process.pid ? current.monitorStartedAt ?? null : null),
+      status: 'running',
+      startedAt: current.startedAt ?? new Date().toISOString(),
+      monitorPid: me.pid,
+      monitorStartedAt: me.startedAt,
     }));
     if (!record || isTerminal(record.status)) return record;
     return await executeJob(repoKey, jobId);
@@ -597,7 +535,7 @@ export async function runMonitor(repoKey, jobId) {
         hint: 'run the job again; if this keeps happening, report it with the job id',
       });
     } catch {
-      return null; // the record cannot be written either; status settles it once this monitor is gone
+      return null; // the outcome cannot be written either; status settles it once this monitor is gone
     }
   } finally {
     for (const name of signals) process.off(name, onSignal);
@@ -613,7 +551,7 @@ async function stopAfterError(repoKey, jobId) {
       await activeAttempt.stop('cancel');
       return;
     }
-    const record = readJson(jobPaths(repoKey, jobId).record);
+    const record = readJob(repoKey, jobId);
     if (record?.agyPgid) {
       await terminateGroup({ pgid: record.agyPgid, pid: record.agyPid, startedAt: record.agyStartedAt ?? null }, { graceMs: KILL_GRACE_MS });
     }
@@ -622,10 +560,10 @@ async function stopAfterError(repoKey, jobId) {
   }
 }
 
-/** Run agy to completion and finalize the record. Executed by the monitor process. */
+/** Run agy to completion and record the outcome. Executed by the monitor process. */
 export async function executeJob(repoKey, jobId) {
   const paths = jobPaths(repoKey, jobId);
-  let record = readJson(paths.record);
+  let record = readJob(repoKey, jobId);
   if (!record) throw new Error(`no record for job ${jobId}`);
   if (isTerminal(record.status)) return record;
 
@@ -751,7 +689,7 @@ async function runAttempt(record, paths, binary, prompt, model, deadlineAt) {
   };
   activeAttempt = { stop };
 
-  const stored = updateJob(record.repoKey, record.id, (current) => ({
+  const stored = writeRecord(record.repoKey, record.id, (current) => ({
     ...current,
     status: 'running',
     startedAt: current.startedAt ?? new Date().toISOString(),
@@ -888,27 +826,22 @@ export async function requestCancel(jobId, { graceMs = KILL_GRACE_MS } = {}) {
  */
 export function reconcile(record) {
   const state = jobState(record);
-  if (state === JOB_STATE.DEAD) return settle(record, settledFromLogs(record));
-  if (state === JOB_STATE.ABANDONED) return settle(record, settledAbandoned(record));
+  if (state === JOB_STATE.DEAD) return settleDead(record) ?? record;
+  if (state === JOB_STATE.ABANDONED) return abandonJob(record, settledAbandoned(record)) ?? readJob(record.repoKey, record.id) ?? record;
   return record;
 }
 
-/** Finalize `record` with `fields`, provided it is still the job that was judged unrun. */
-function settle(record, fields) {
-  const stored = updateJob(record.repoKey, record.id, (current) => {
-    // A monitor that has recorded itself since (or a different one) is not the one judged gone.
-    if (current.monitorPid !== record.monitorPid || (current.monitorStartedAt ?? null) !== (record.monitorStartedAt ?? null)) {
-      return null;
-    }
-    return { ...current, ...fields(current), finishedAt: new Date().toISOString() };
+function settleDead(record) {
+  const fromLogs = settledFromLogs(record);
+  return finalizeJob(record.repoKey, record.id, (current) => {
+    // Judged on this monitor; the monitor slot is written once, so this only guards records from before it.
+    if (current.monitorPid !== record.monitorPid || (current.monitorStartedAt ?? null) !== (record.monitorStartedAt ?? null)) return null;
+    return fromLogs(current);
   });
-  if (stored && isTerminal(stored.status)) cleanUp(stored);
-  return stored ?? record;
 }
 
 function settledFromLogs(record) {
   const paths = jobPaths(record.repoKey, record.id);
-  // Read outside the lock: nobody is writing these logs' record any more.
   const outcome = classifyOutcome({
     cancelled: fs.existsSync(paths.cancel),
     stdout: readFileSafe(paths.stdout),
@@ -1026,7 +959,7 @@ export function listJobs({ repoKey, all = false } = {}) {
   const records = [];
   for (const key of keys) {
     for (const jobId of listJobIds(key)) {
-      const record = readJson(jobPaths(key, jobId).record);
+      const record = readJob(key, jobId);
       if (record) records.push(reconcile(record));
     }
   }
